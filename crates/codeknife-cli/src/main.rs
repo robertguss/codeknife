@@ -21,8 +21,12 @@ use codeknife_core::git::GitContext;
 use codeknife_core::graph::Graph;
 use codeknife_core::model::CodeModel;
 use codeknife_dead::{DeadOptions, analyze as analyze_dead};
+use codeknife_deps::{DepsOptions, analyze as analyze_deps};
+use codeknife_docs::{DocsOptions, analyze as analyze_docs};
 use codeknife_format::{OutputFormat, ResolvedFormat, render};
 use codeknife_lang::build_code_model;
+use codeknife_sec::analyze as analyze_sec;
+use codeknife_slop::analyze as analyze_slop;
 
 use crate::cli::{BaselineAction, Cli, Command, FormatArg, HookTarget};
 
@@ -159,6 +163,83 @@ fn run() -> Result<u8> {
                 started,
             })
         }
+        Command::Slop => {
+            let started = Instant::now();
+            let ctx = load_context(&cli, &root)?;
+            let findings = analyze_slop(&ctx.model, &ctx.graph, &ctx.cfg, ctx.changed.as_ref())?;
+            emit_report(ReportParams {
+                command: "slop",
+                root: &root,
+                model: &ctx.model,
+                format,
+                max_items: cli.max_items,
+                raw_findings: findings,
+                notes: Vec::new(),
+                loosenings: Vec::new(),
+                started,
+            })
+        }
+        Command::Sec => {
+            let started = Instant::now();
+            let ctx = load_context(&cli, &root)?;
+            let findings = analyze_sec(&ctx.model, ctx.changed.as_ref())?;
+            emit_report(ReportParams {
+                command: "sec",
+                root: &root,
+                model: &ctx.model,
+                format,
+                max_items: cli.max_items,
+                raw_findings: findings,
+                notes: Vec::new(),
+                loosenings: Vec::new(),
+                started,
+            })
+        }
+        Command::Deps { verify_registry } => {
+            let started = Instant::now();
+            let ctx = load_context(&cli, &root)?;
+            let res = analyze_deps(
+                &ctx.model,
+                ctx.changed.as_ref(),
+                &DepsOptions {
+                    verify_registry: *verify_registry,
+                    ..Default::default()
+                },
+            )?;
+            emit_report(ReportParams {
+                command: "deps",
+                root: &root,
+                model: &ctx.model,
+                format,
+                max_items: cli.max_items,
+                raw_findings: res.findings,
+                notes: res.notes,
+                loosenings: Vec::new(),
+                started,
+            })
+        }
+        Command::Docs => {
+            let started = Instant::now();
+            let ctx = load_context(&cli, &root)?;
+            let findings = analyze_docs(
+                &ctx.model,
+                ctx.changed.as_ref(),
+                &DocsOptions {
+                    known_cli_flags: collect_cli_flags(&Cli::command()),
+                },
+            )?;
+            emit_report(ReportParams {
+                command: "docs",
+                root: &root,
+                model: &ctx.model,
+                format,
+                max_items: cli.max_items,
+                raw_findings: findings,
+                notes: Vec::new(),
+                loosenings: Vec::new(),
+                started,
+            })
+        }
         _ => cmd_blade_placeholder(&cli, &root, format),
     }
 }
@@ -236,6 +317,24 @@ fn emit_report(mut p: ReportParams<'_>) -> Result<u8> {
     report.tally();
     println!("{}", render(&report, p.format, p.max_items));
     Ok(u8::from(!report.passed))
+}
+
+fn collect_cli_flags(cmd: &clap::Command) -> BTreeSet<String> {
+    let mut flags = BTreeSet::new();
+    let mut stack = vec![cmd];
+    while let Some(c) = stack.pop() {
+        for arg in c.get_arguments() {
+            if let Some(long) = arg.get_long() {
+                flags.insert(format!("--{long}"));
+            }
+        }
+        for sub in c.get_subcommands() {
+            stack.push(sub);
+        }
+    }
+    flags.insert("--help".into());
+    flags.insert("--version".into());
+    flags
 }
 
 fn map_format(f: FormatArg) -> OutputFormat {

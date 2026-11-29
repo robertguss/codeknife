@@ -12,7 +12,9 @@ registry = ["dep:ureq"]
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 codeknife-core.workspace = true
+ignore.workspace = true
 rayon.workspace = true
 regex.workspace = true
 serde.workspace = true
@@ -21,4 +23,5 @@ toml.workspace = true
 ureq = { workspace = true, optional = true }
 
 [dev-dependencies]
+codeknife-lang.workspace = true
 tempfile.workspace = true

@@ -15,4 +15,5 @@ regex.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+codeknife-lang.workspace = true
 tempfile.workspace = true
