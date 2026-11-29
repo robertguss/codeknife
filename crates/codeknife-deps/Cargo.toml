@@ -1,0 +1,24 @@
+[package]
+name = "codeknife-deps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CodeKnife component: codeknife-deps"
+
+[features]
+default = ["registry"]
+registry = ["dep:ureq"]
+
+[dependencies]
+anyhow.workspace = true
+codeknife-core.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+ureq = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

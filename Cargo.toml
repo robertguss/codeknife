@@ -1,0 +1,83 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/codeknife-core",
+    "crates/codeknife-lang",
+    "crates/codeknife-format",
+    "crates/codeknife-comments",
+    "crates/codeknife-arch",
+    "crates/codeknife-clones",
+    "crates/codeknife-dead",
+    "crates/codeknife-slop",
+    "crates/codeknife-sec",
+    "crates/codeknife-tests",
+    "crates/codeknife-mutate",
+    "crates/codeknife-churn",
+    "crates/codeknife-blast",
+    "crates/codeknife-deps",
+    "crates/codeknife-docs",
+    "crates/codeknife-map",
+    "crates/codeknife-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertguss/codeknife"
+homepage = "https://github.com/robertguss/codeknife"
+authors = ["Robert Guss"]
+
+[workspace.dependencies]
+codeknife-core = { path = "crates/codeknife-core" }
+codeknife-lang = { path = "crates/codeknife-lang" }
+codeknife-format = { path = "crates/codeknife-format" }
+codeknife-comments = { path = "crates/codeknife-comments" }
+codeknife-arch = { path = "crates/codeknife-arch" }
+codeknife-clones = { path = "crates/codeknife-clones" }
+codeknife-dead = { path = "crates/codeknife-dead" }
+codeknife-slop = { path = "crates/codeknife-slop" }
+codeknife-sec = { path = "crates/codeknife-sec" }
+codeknife-tests = { path = "crates/codeknife-tests" }
+codeknife-mutate = { path = "crates/codeknife-mutate" }
+codeknife-churn = { path = "crates/codeknife-churn" }
+codeknife-blast = { path = "crates/codeknife-blast" }
+codeknife-deps = { path = "crates/codeknife-deps" }
+codeknife-docs = { path = "crates/codeknife-docs" }
+codeknife-map = { path = "crates/codeknife-map" }
+
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+clap_usage = "5.0"
+globset = "0.4"
+gix = { version = "0.91", default-features = false, features = ["revision", "index", "blob-diff", "status", "sha1"] }
+ignore = "0.4"
+owo-colors = { version = "4.4", features = ["supports-colors"] }
+rayon = "1.12"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+streaming-iterator = "0.1"
+thiserror = "2.0"
+toml = "0.8"
+tree-sitter = "0.25"
+tree-sitter-go = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+assert_cmd = "2.0"
+criterion = "0.5"
+predicates = "3.1"
+tempfile = "3.27"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

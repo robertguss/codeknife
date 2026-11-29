@@ -1,0 +1,43 @@
+[package]
+name = "codeknife-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The Swiss Army Knife for deterministic code quality (CLI)"
+
+[[bin]]
+name = "codeknife"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+clap_usage.workspace = true
+ignore.workspace = true
+owo-colors.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+codeknife-core.workspace = true
+codeknife-lang.workspace = true
+codeknife-format.workspace = true
+codeknife-comments.workspace = true
+codeknife-arch.workspace = true
+codeknife-clones.workspace = true
+codeknife-dead.workspace = true
+codeknife-slop.workspace = true
+codeknife-sec.workspace = true
+codeknife-tests.workspace = true
+codeknife-mutate.workspace = true
+codeknife-churn.workspace = true
+codeknife-blast.workspace = true
+codeknife-deps.workspace = true
+codeknife-docs.workspace = true
+codeknife-map.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+tempfile.workspace = true

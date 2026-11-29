@@ -1,0 +1,16 @@
+[package]
+name = "codeknife-dead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CodeKnife component: codeknife-dead"
+
+[dependencies]
+anyhow.workspace = true
+codeknife-core.workspace = true
+rayon.workspace = true
+tree-sitter.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

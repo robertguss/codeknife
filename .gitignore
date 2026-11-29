@@ -1,0 +1,5 @@
+/target
+.codeknife/
+*.html
+!tests/fixtures/**/*.html
+.DS_Store

@@ -1,0 +1,18 @@
+[package]
+name = "codeknife-comments"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CodeKnife component: codeknife-comments"
+
+[dependencies]
+anyhow.workspace = true
+codeknife-core.workspace = true
+codeknife-lang.workspace = true
+rayon.workspace = true
+regex.workspace = true
+tree-sitter.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

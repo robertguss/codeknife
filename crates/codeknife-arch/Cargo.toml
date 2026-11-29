@@ -1,0 +1,18 @@
+[package]
+name = "codeknife-arch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CodeKnife component: codeknife-arch"
+
+[dependencies]
+anyhow.workspace = true
+codeknife-core.workspace = true
+globset.workspace = true
+rayon.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
