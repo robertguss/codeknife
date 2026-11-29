@@ -44,10 +44,7 @@ pub fn run_stdin_hook() -> Result<HookDecision> {
 /// Pure classifier over PreToolUse JSON payloads (also directly unit-tested).
 pub fn classify_hook_event(raw_json: &str) -> Result<HookDecision> {
     let val: Value = serde_json::from_str(raw_json).context("invalid hook JSON payload")?;
-    let tool = val
-        .get("tool_name")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let tool = val.get("tool_name").and_then(Value::as_str).unwrap_or("");
     let tool_input = val.get("tool_input");
 
     let field = |name: &str| -> Option<&str> {
@@ -112,10 +109,7 @@ fn classify_file_write(raw_path: &str) -> HookDecision {
 
     let protected = norm.contains("/.git/hooks/")
         || norm.starts_with(".git/hooks/")
-        || matches!(
-            fname,
-            "codeknife.toml" | "codeknife.baseline" | "arch.toml"
-        );
+        || matches!(fname, "codeknife.toml" | "codeknife.baseline" | "arch.toml");
 
     if protected {
         HookDecision::Deny(format!(
@@ -132,11 +126,18 @@ mod tests {
 
     #[test]
     fn hook_blocks_no_verify_and_protected_edits_while_allowing_normal_work() {
-        let bypass = r#"{"tool_name":"Bash","tool_input":{"command":"git commit --no-verify -m wip"}}"#;
-        assert!(matches!(classify_hook_event(bypass).unwrap(), HookDecision::Deny(_)));
+        let bypass =
+            r#"{"tool_name":"Bash","tool_input":{"command":"git commit --no-verify -m wip"}}"#;
+        assert!(matches!(
+            classify_hook_event(bypass).unwrap(),
+            HookDecision::Deny(_)
+        ));
 
         let edit_cfg = r#"{"tool_name":"Edit","tool_input":{"file_path":"codeknife.baseline"}}"#;
-        assert!(matches!(classify_hook_event(edit_cfg).unwrap(), HookDecision::Deny(_)));
+        assert!(matches!(
+            classify_hook_event(edit_cfg).unwrap(),
+            HookDecision::Deny(_)
+        ));
 
         let normal = r#"{"tool_name":"Bash","tool_input":{"command":"cargo test --workspace"}}"#;
         assert_eq!(classify_hook_event(normal).unwrap(), HookDecision::Allow);

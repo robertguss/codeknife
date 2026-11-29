@@ -101,6 +101,9 @@ mod tests {
         r.tally();
         let parsed: Value = serde_json::from_str(&render_sarif(&r)).unwrap();
         assert_eq!(parsed["version"], "2.1.0");
-        assert_eq!(parsed["runs"][0]["results"][0]["ruleId"], "CK_SLOP_EMPTY_CATCH");
+        assert_eq!(
+            parsed["runs"][0]["results"][0]["ruleId"],
+            "CK_SLOP_EMPTY_CATCH"
+        );
     }
 }

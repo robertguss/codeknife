@@ -111,7 +111,10 @@ fn walk_complexity(node: Node<'_>, src: &[u8], depth: usize, stats: &mut Complex
 
     if (kind == "binary_expression" || kind == "boolean_operator")
         && let Ok(text) = node.utf8_text(src)
-        && (text.contains("&&") || text.contains("||") || text.contains(" and ") || text.contains(" or "))
+        && (text.contains("&&")
+            || text.contains("||")
+            || text.contains(" and ")
+            || text.contains(" or "))
     {
         stats.cyclomatic += 1;
         stats.cognitive += 1;
@@ -133,7 +136,11 @@ fn walk_complexity(node: Node<'_>, src: &[u8], depth: usize, stats: &mut Complex
 
 /// Normalizes an AST subtree into canonical structural tokens (replacing local names/literals with `$ID`/`$LIT`).
 #[must_use]
-pub fn normalize_ast_tokens(node: Node<'_>, src: &[u8], bound_vars: &HashSet<String>) -> Vec<String> {
+pub fn normalize_ast_tokens(
+    node: Node<'_>,
+    src: &[u8],
+    bound_vars: &HashSet<String>,
+) -> Vec<String> {
     let mut all_bound = bound_vars.clone();
     collect_local_binders(node, src, &mut all_bound);
     let mut tokens = Vec::new();
@@ -229,7 +236,10 @@ fn collect_norm_tokens(
             out.push("$LIT".into());
             return;
         }
-        if matches!(kind, "identifier" | "field_identifier" | "property_identifier") {
+        if matches!(
+            kind,
+            "identifier" | "field_identifier" | "property_identifier"
+        ) {
             let parent_kind = node.parent().map(|p| p.kind()).unwrap_or("");
             if matches!(
                 parent_kind,
@@ -446,7 +456,9 @@ fn find_next_meaningful_node(node: Node<'_>, src: &[u8]) -> (Option<String>, Opt
                 .map(|s| s.lines().take(2).collect::<Vec<_>>().join(" "));
             let kind = n.kind().to_string();
             let on_unsafe = kind == "unsafe_block"
-                || txt.as_deref().is_some_and(|t| t.trim_start().starts_with("unsafe "));
+                || txt
+                    .as_deref()
+                    .is_some_and(|t| t.trim_start().starts_with("unsafe "));
             return (txt, Some(kind), on_unsafe);
         }
         cur = n.next_named_sibling();
@@ -504,7 +516,11 @@ pub fn scan_string_boundaries(
         let kind = node.kind();
         if matches!(
             kind,
-            "string_literal" | "string" | "interpreted_string_literal" | "raw_string_literal" | "string_fragment"
+            "string_literal"
+                | "string"
+                | "interpreted_string_literal"
+                | "raw_string_literal"
+                | "string_fragment"
         ) && let Ok(raw) = node.utf8_text(bytes)
         {
             let trimmed = raw.trim_matches(|c| c == '"' || c == '\'' || c == '`');
@@ -515,7 +531,11 @@ pub fn scan_string_boundaries(
                 .map(|r| r.name.clone());
 
             // Route literals like "/api/users/:id"
-            if trimmed.starts_with('/') && trimmed.len() > 2 && !trimmed.contains(' ') && !trimmed.starts_with("//") {
+            if trimmed.starts_with('/')
+                && trimmed.len() > 2
+                && !trimmed.contains(' ')
+                && !trimmed.starts_with("//")
+            {
                 out.push(BoundaryToken {
                     kind: BoundaryKind::HttpRoute,
                     token: trimmed.to_string(),
@@ -531,7 +551,9 @@ pub fn scan_string_boundaries(
             for kw in [" FROM ", " INTO ", " UPDATE ", " JOIN "] {
                 if let Some(idx) = upper.find(kw) {
                     let rest = trimmed[idx + kw.len()..].trim_start();
-                    if let Some(tbl) = rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.').next()
+                    if let Some(tbl) = rest
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+                        .next()
                         && !tbl.is_empty()
                     {
                         out.push(BoundaryToken {
@@ -579,7 +601,11 @@ fn extract_env_var_key(call_txt: &str) -> Option<String> {
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
-        if key.len() >= 2 && key.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') {
+        if key.len() >= 2
+            && key
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
             return Some(key);
         }
     }

@@ -16,7 +16,7 @@ use codeknife_core::model::{CodeModel, ItemKind};
 use codeknife_lang::{MutationSite, adapter_for, parse_source};
 use rayon::prelude::*;
 
-use crate::cache::{CachedMutant, MutateCache, MutantOutcome};
+use crate::cache::{CachedMutant, MutantOutcome, MutateCache};
 use crate::worker::{CommandStatus, WorkerWorkspace, run_test_with_timeout};
 
 #[derive(Debug, Clone, Default)]
@@ -119,12 +119,16 @@ pub fn analyze(
     let (base_status, base_elapsed) =
         run_test_with_timeout(&model.root, &test_cmd, Duration::from_secs(120))?;
     if base_status != CommandStatus::Passed {
-        bail!("baseline tests failed (`{test_cmd}`); fix baseline tests before running `codeknife mutate`");
+        bail!(
+            "baseline tests failed (`{test_cmd}`); fix baseline tests before running `codeknife mutate`"
+        );
     }
 
     let timeout = Duration::from_secs(
-        (base_elapsed.as_secs().saturating_mul(u64::from(cfg.mutate.timeout_multiplier)))
-            .max(cfg.mutate.min_timeout_secs),
+        (base_elapsed
+            .as_secs()
+            .saturating_mul(u64::from(cfg.mutate.timeout_multiplier)))
+        .max(cfg.mutate.min_timeout_secs),
     );
 
     let mut cache = if opts.no_cache {
@@ -294,7 +298,9 @@ fn resolve_test_command(model: &CodeModel, cfg: &Config, opts: &MutateOptions) -
     {
         return Ok(spec.command);
     }
-    bail!("no test command discovered; pass `--test-command` or configure `[mutate]` in codeknife.toml")
+    bail!(
+        "no test command discovered; pass `--test-command` or configure `[mutate]` in codeknife.toml"
+    )
 }
 
 fn execute_single_mutant(
@@ -368,7 +374,12 @@ mod tests {
         assert!(first.executed >= 2);
         assert!(first.killed >= 1);
         assert!(first.survived >= 1);
-        assert!(first.findings.iter().any(|f| f.rule == "CK_MUTATE_SURVIVOR"));
+        assert!(
+            first
+                .findings
+                .iter()
+                .any(|f| f.rule == "CK_MUTATE_SURVIVOR")
+        );
 
         // Second run with unchanged functions should reuse cached kills.
         let second = analyze(&model, &cfg, None, &opts).unwrap();
@@ -404,6 +415,9 @@ mod tests {
         )
         .unwrap();
         assert!(res.executed >= 1);
-        assert!(res.survived >= 1, "age >= 18 -> age > 18 survives when 18 is untested");
+        assert!(
+            res.survived >= 1,
+            "age >= 18 -> age > 18 survives when 18 is untested"
+        );
     }
 }

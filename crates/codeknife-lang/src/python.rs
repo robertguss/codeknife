@@ -217,11 +217,7 @@ impl<'a> PyExtractor<'a> {
             }
         } else if let Some(rest) = t.strip_prefix("import ") {
             for part in rest.split(',') {
-                let mod_name = part
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
+                let mod_name = part.split_whitespace().next().unwrap_or("").to_string();
                 let root_pkg = mod_name.split('.').next().unwrap_or("");
                 if !mod_name.is_empty() {
                     self.imports.push(ExtractedImport {
@@ -336,7 +332,8 @@ impl<'a> PyExtractor<'a> {
             || node
                 .utf8_text(self.src)
                 .is_ok_and(|t| t.trim_start().starts_with("async "));
-        let is_test_fn = name.starts_with("test_") && (self.is_test_file || owner_class.is_some_and(|c| c.starts_with("Test")));
+        let is_test_fn = name.starts_with("test_")
+            && (self.is_test_file || owner_class.is_some_and(|c| c.starts_with("Test")));
         let vis = if name.starts_with('_') && !name.starts_with("__") {
             Visibility::Private
         } else {
@@ -510,7 +507,10 @@ fn collect_py_refs_and_fields(
                 in_test,
             });
         } else if kind == "attribute"
-            && let (Some(obj), Some(attr)) = (n.child_by_field_name("object"), n.child_by_field_name("attribute"))
+            && let (Some(obj), Some(attr)) = (
+                n.child_by_field_name("object"),
+                n.child_by_field_name("attribute"),
+            )
             && let (Ok(o_txt), Ok(a_txt)) = (obj.utf8_text(src), attr.utf8_text(src))
         {
             if o_txt == "self" {

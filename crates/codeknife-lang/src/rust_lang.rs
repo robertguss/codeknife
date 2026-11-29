@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
-use codeknife_core::model::{Item, Language, ModuleTree, NodeId, RefKind, SourceFile, Visibility};
 use codeknife_core::model::ItemKind;
 use codeknife_core::model::ParamInfo;
+use codeknife_core::model::{Item, Language, ModuleTree, NodeId, RefKind, SourceFile, Visibility};
 use tree_sitter::{Node, Tree};
 
 use crate::adapter::{
@@ -17,7 +17,9 @@ use crate::common::{
     FnRange, body_hash, compute_complexity, extract_comments_and_suppressions,
     extract_statement_blocks, normalize_ast_tokens, scan_string_boundaries,
 };
-use crate::shared_extract::{analyze_test_body, collect_ast_mutations, detect_guarded_params, find_manifest_dirs};
+use crate::shared_extract::{
+    analyze_test_body, collect_ast_mutations, detect_guarded_params, find_manifest_dirs,
+};
 
 pub struct RustAdapter;
 
@@ -122,7 +124,10 @@ impl LanguageAdapter for RustAdapter {
         let candidate = if raw_import.starts_with("crate::") {
             format!("{pkg_root}::{cleaned}")
         } else if raw_import.starts_with("super::") {
-            let parent = from_qual.rsplit_once("::").map(|(p, _)| p).unwrap_or(pkg_root);
+            let parent = from_qual
+                .rsplit_once("::")
+                .map(|(p, _)| p)
+                .unwrap_or(pkg_root);
             format!("{parent}::{}", raw_import.trim_start_matches("super::"))
         } else {
             format!("{from_qual}::{cleaned}")
@@ -239,12 +244,13 @@ impl<'a> RustExtractor<'a> {
             .trim_end_matches(';')
             .trim();
         let line = node.start_position().row + 1;
-        let is_internal = raw.starts_with("crate::")
-            || raw.starts_with("super::")
-            || raw.starts_with("self::");
+        let is_internal =
+            raw.starts_with("crate::") || raw.starts_with("super::") || raw.starts_with("self::");
         let root_crate = raw.split("::").next().unwrap_or(raw).to_string();
-        if !matches!(root_crate.as_str(), "std" | "core" | "alloc" | "crate" | "super" | "self")
-            && !is_internal
+        if !matches!(
+            root_crate.as_str(),
+            "std" | "core" | "alloc" | "crate" | "super" | "self"
+        ) && !is_internal
         {
             self.imports.push(ExtractedImport {
                 raw_path: root_crate,
@@ -372,14 +378,30 @@ impl<'a> RustExtractor<'a> {
         let ty_name = node
             .child_by_field_name("type")
             .and_then(|n| n.utf8_text(self.src).ok())
-            .map(|s| s.split('<').next().unwrap_or(s).rsplit("::").next().unwrap_or(s).trim().to_string());
+            .map(|s| {
+                s.split('<')
+                    .next()
+                    .unwrap_or(s)
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(s)
+                    .trim()
+                    .to_string()
+            });
         let trait_node = node.child_by_field_name("trait");
         let is_trait_impl = trait_node.is_some();
         if let (Some(tn), Some(owner)) = (
             trait_node.and_then(|n| n.utf8_text(self.src).ok()),
             ty_name.as_deref(),
         ) {
-            let trait_short = tn.split('<').next().unwrap_or(tn).rsplit("::").next().unwrap_or(tn).trim();
+            let trait_short = tn
+                .split('<')
+                .next()
+                .unwrap_or(tn)
+                .rsplit("::")
+                .next()
+                .unwrap_or(tn)
+                .trim();
             self.references.push(ExtractedRef {
                 from_item_idx: None,
                 target_name: trait_short.to_string(),
@@ -445,7 +467,9 @@ impl<'a> RustExtractor<'a> {
             || header_txt.trim_start().starts_with("async ");
         let vis = rust_visibility(node, self.src);
         let is_entrypoint = name == "main"
-            || attrs.iter().any(|a| a.contains("command") || a.contains("get(") || a.contains("post("));
+            || attrs
+                .iter()
+                .any(|a| a.contains("command") || a.contains("get(") || a.contains("post("));
 
         let params = extract_rust_params(node, self.src);
         let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
@@ -553,7 +577,9 @@ fn compute_rust_module(rel_path: &str, pkg_name: &str, pkg_rel: &str) -> (String
     let within = if pkg_rel.is_empty() {
         rel_path
     } else {
-        rel_path.strip_prefix(&format!("{pkg_rel}/")).unwrap_or(rel_path)
+        rel_path
+            .strip_prefix(&format!("{pkg_rel}/"))
+            .unwrap_or(rel_path)
     };
     let clean = within.strip_prefix("src/").unwrap_or(within);
     let is_entry = clean == "lib.rs" || clean == "main.rs";
@@ -651,7 +677,10 @@ fn collect_rust_refs_and_fields(
         } else if kind == "macro_invocation" {
             collect_macro_calls(n, src, item_idx, in_test, refs);
         } else if kind == "field_expression"
-            && let (Some(val), Some(fld)) = (n.child_by_field_name("value"), n.child_by_field_name("field"))
+            && let (Some(val), Some(fld)) = (
+                n.child_by_field_name("value"),
+                n.child_by_field_name("field"),
+            )
             && let (Ok(v_txt), Ok(f_txt)) = (val.utf8_text(src), fld.utf8_text(src))
         {
             if v_txt == "self" {
@@ -720,15 +749,33 @@ fn collect_macro_calls(
 fn split_rust_call(raw: &str) -> (Option<String>, String) {
     let clean = raw.trim();
     if let Some((recv, method)) = clean.rsplit_once('.') {
-        return (Some(recv.trim().to_string()), method.split('<').next().unwrap_or(method).trim().to_string());
+        return (
+            Some(recv.trim().to_string()),
+            method
+                .split('<')
+                .next()
+                .unwrap_or(method)
+                .trim()
+                .to_string(),
+        );
     }
     if let Some((q, name)) = clean.rsplit_once("::") {
-        return (Some(q.trim().to_string()), name.split('<').next().unwrap_or(name).trim().to_string());
+        return (
+            Some(q.trim().to_string()),
+            name.split('<').next().unwrap_or(name).trim().to_string(),
+        );
     }
-    (None, clean.split('<').next().unwrap_or(clean).trim().to_string())
+    (
+        None,
+        clean.split('<').next().unwrap_or(clean).trim().to_string(),
+    )
 }
 
-fn detect_rust_wrapper(body: Node<'_>, src: &[u8], owner: Option<&str>) -> Option<ExtractedWrapper> {
+fn detect_rust_wrapper(
+    body: Node<'_>,
+    src: &[u8],
+    owner: Option<&str>,
+) -> Option<ExtractedWrapper> {
     let mut cursor = body.walk();
     let stmts: Vec<Node<'_>> = body
         .named_children(&mut cursor)
@@ -737,10 +784,17 @@ fn detect_rust_wrapper(body: Node<'_>, src: &[u8], owner: Option<&str>) -> Optio
     if stmts.len() != 1 {
         return None;
     }
-    let raw = stmts[0].utf8_text(src).ok()?.trim().trim_end_matches(';').trim();
+    let raw = stmts[0]
+        .utf8_text(src)
+        .ok()?
+        .trim()
+        .trim_end_matches(';')
+        .trim();
     let stripped = raw.strip_prefix("return ").unwrap_or(raw).trim();
     if let Some(o) = owner
-        && let Some(fld) = stripped.strip_prefix("&self.").or_else(|| stripped.strip_prefix("self."))
+        && let Some(fld) = stripped
+            .strip_prefix("&self.")
+            .or_else(|| stripped.strip_prefix("self."))
         && fld.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
         return Some(ExtractedWrapper::FieldAccessor {
@@ -749,7 +803,9 @@ fn detect_rust_wrapper(body: Node<'_>, src: &[u8], owner: Option<&str>) -> Optio
             mutable: raw.contains("&mut "),
         });
     }
-    if stmts[0].kind() == "call_expression" || (stmts[0].kind() == "expression_statement" && stripped.ends_with(')')) {
+    if stmts[0].kind() == "call_expression"
+        || (stmts[0].kind() == "expression_statement" && stripped.ends_with(')'))
+    {
         let callee = stripped.split('(').next()?.trim();
         let (_, name) = split_rust_call(callee);
         if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {

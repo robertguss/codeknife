@@ -216,7 +216,9 @@ impl<'a> TsExtractor<'a> {
         match node.kind() {
             "function_declaration" => self.extract_function(node, None, vis),
             "class_declaration" => self.extract_class(node, vis),
-            "interface_declaration" | "type_alias_declaration" => self.extract_interface_or_type(node, vis),
+            "interface_declaration" | "type_alias_declaration" => {
+                self.extract_interface_or_type(node, vis)
+            }
             "lexical_declaration" | "variable_declaration" => self.extract_var_fn(node, vis),
             "expression_statement" => {
                 self.scan_calls_for_tests_and_requires(node);
@@ -287,7 +289,9 @@ impl<'a> TsExtractor<'a> {
                             });
                         }
                     }
-                    "method_definition" => self.extract_function(member, Some(&name), Visibility::Public),
+                    "method_definition" => {
+                        self.extract_function(member, Some(&name), Visibility::Public)
+                    }
                     _ => {}
                 }
             }
@@ -379,8 +383,10 @@ impl<'a> TsExtractor<'a> {
         let mut cursor = node.walk();
         for decl in node.named_children(&mut cursor) {
             if decl.kind() == "variable_declarator"
-                && let (Some(name_n), Some(val_n)) =
-                    (decl.child_by_field_name("name"), decl.child_by_field_name("value"))
+                && let (Some(name_n), Some(val_n)) = (
+                    decl.child_by_field_name("name"),
+                    decl.child_by_field_name("value"),
+                )
                 && matches!(val_n.kind(), "arrow_function" | "function_expression")
                 && let Ok(name) = name_n.utf8_text(self.src)
             {
@@ -503,13 +509,18 @@ impl<'a> TsExtractor<'a> {
                 }
 
                 // Vitest / Jest `it("...", () => {})` or `test("...", () => {})`
-                if matches!(fname, "it" | "test" | "it.only" | "test.only" | "it.concurrent")
-                    && let Some(args) = cur.child_by_field_name("arguments")
+                if matches!(
+                    fname,
+                    "it" | "test" | "it.only" | "test.only" | "it.concurrent"
+                ) && let Some(args) = cur.child_by_field_name("arguments")
                 {
                     let test_name = args
                         .named_child(0)
                         .and_then(|n| n.utf8_text(self.src).ok())
-                        .map(|s| s.trim_matches(|c| c == '\'' || c == '"' || c == '`').to_string())
+                        .map(|s| {
+                            s.trim_matches(|c| c == '\'' || c == '"' || c == '`')
+                                .to_string()
+                        })
                         .unwrap_or_else(|| "test".into());
                     if let Some(cb) = args.named_child(1)
                         && matches!(cb.kind(), "arrow_function" | "function_expression")
@@ -644,7 +655,10 @@ fn collect_ts_refs_and_fields(
                 in_test,
             });
         } else if kind == "member_expression"
-            && let (Some(obj), Some(prop)) = (n.child_by_field_name("object"), n.child_by_field_name("property"))
+            && let (Some(obj), Some(prop)) = (
+                n.child_by_field_name("object"),
+                n.child_by_field_name("property"),
+            )
             && let (Ok(o_txt), Ok(p_txt)) = (obj.utf8_text(src), prop.utf8_text(src))
         {
             if o_txt == "this" {
@@ -678,7 +692,12 @@ fn detect_ts_wrapper(body: Node<'_>, src: &[u8], owner: Option<&str>) -> Option<
     if stmts.len() != 1 {
         return None;
     }
-    let raw = stmts[0].utf8_text(src).ok()?.trim().trim_end_matches(';').trim();
+    let raw = stmts[0]
+        .utf8_text(src)
+        .ok()?
+        .trim()
+        .trim_end_matches(';')
+        .trim();
     let expr = raw.strip_prefix("return ").unwrap_or(raw).trim();
     if let Some(o) = owner
         && let Some(fld) = expr.strip_prefix("this.")

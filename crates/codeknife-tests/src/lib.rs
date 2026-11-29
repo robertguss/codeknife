@@ -213,7 +213,9 @@ fn evaluate_test_theater(
             );
         }
 
-        if t.mock_setups >= 3 && t.mock_assertions >= t.total_assertions.saturating_sub(t.mock_assertions) {
+        if t.mock_setups >= 3
+            && t.mock_assertions >= t.total_assertions.saturating_sub(t.mock_assertions)
+        {
             out.push(
                 Finding::new(
                     "CK_TEST_MOCK_THEATER",
@@ -315,7 +317,11 @@ mod tests {
     fn detects_test_theater_and_high_crap_from_lcov() {
         let dir = TempDir::new().unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
-        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname=\"td\"\nversion=\"0.1.0\"\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname=\"td\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
         std::fs::write(
             dir.path().join("src/lib.rs"),
             r#"

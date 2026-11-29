@@ -197,7 +197,11 @@ pub fn add(a: i32, b: i32) -> i32 {
 }
 "#;
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
-        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname=\"t\"\nversion=\"0.1.0\"\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname=\"t\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
         std::fs::write(dir.path().join("src/lib.rs"), src).unwrap();
 
         let cfg = Config::default();
@@ -234,11 +238,19 @@ pub fn add(a: i32, b: i32) -> i32 {
 
         let after = std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
         assert!(after.contains("SPDX-License-Identifier: MIT"));
-        assert!(after.contains("workaround: keep this for now"), "apology sermons must NOT be silently deleted");
+        assert!(
+            after.contains("workaround: keep this for now"),
+            "apology sermons must NOT be silently deleted"
+        );
         assert!(!after.contains("HELPERS"));
         assert!(!after.contains("old_dead"));
         assert!(!after.contains("Added as requested"));
-        let reparsed = codeknife_lang::parse_source(codeknife_core::model::Language::Rust, "src/lib.rs", &after).unwrap();
+        let reparsed = codeknife_lang::parse_source(
+            codeknife_core::model::Language::Rust,
+            "src/lib.rs",
+            &after,
+        )
+        .unwrap();
         assert!(!reparsed.root_node().has_error());
     }
 }

@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use codeknife_core::config::Config;
-use codeknife_core::finding::{AsciiPicture, Blade, Finding, PictureStep, RelatedSpan, Severity, Span};
+use codeknife_core::finding::{
+    AsciiPicture, Blade, Finding, PictureStep, RelatedSpan, Severity, Span,
+};
 use codeknife_core::graph::Graph;
 use codeknife_core::model::{CodeModel, ItemKind, NodeId, NodeKind, RefKind};
 
@@ -20,12 +22,21 @@ pub fn check_depth(
     check_tangles(model, graph, held, changed_files, &mut findings);
     check_field_leaks(model, graph, changed_files, &mut findings);
     check_shallow_modules(model, graph, held, changed_files, &mut findings);
-    check_wide_dirs(model, cfg.thresholds.max_dir_members, changed_files, &mut findings);
+    check_wide_dirs(
+        model,
+        cfg.thresholds.max_dir_members,
+        changed_files,
+        &mut findings,
+    );
 
     findings
 }
 
-fn module_touches_changed(model: &CodeModel, node_id: NodeId, changed: Option<&BTreeSet<String>>) -> bool {
+fn module_touches_changed(
+    model: &CodeModel,
+    node_id: NodeId,
+    changed: Option<&BTreeSet<String>>,
+) -> bool {
     let Some(filter) = changed else {
         return true;
     };
@@ -63,15 +74,19 @@ pub fn check_module_cycles_with_graph(
             && tm != r.from_module
         {
             let fpath = model.file(r.from_file).path.clone();
-            edges_between
-                .entry((r.from_module, tm))
-                .or_default()
-                .push((fpath, r.line, format!("uses `{}`", r.target_name)));
+            edges_between.entry((r.from_module, tm)).or_default().push((
+                fpath,
+                r.line,
+                format!("uses `{}`", r.target_name),
+            ));
         }
     }
 
     for cycle in &graph.module_cycles {
-        if !cycle.iter().any(|&m| module_touches_changed(model, m, changed)) {
+        if !cycle
+            .iter()
+            .any(|&m| module_touches_changed(model, m, changed))
+        {
             continue;
         }
         let mut steps = Vec::new();
@@ -172,7 +187,10 @@ fn check_tangles(
             });
         }
         let rest = if tangle.len() > held_in_mind {
-            Some(format!("... and {} more coupled items", tangle.len() - held_in_mind))
+            Some(format!(
+                "... and {} more coupled items",
+                tangle.len() - held_in_mind
+            ))
         } else {
             None
         };

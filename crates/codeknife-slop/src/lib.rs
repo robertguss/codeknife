@@ -89,7 +89,9 @@ fn scan_file_ast(
         if matches!(kind, "catch_clause" | "except_clause") {
             let body = node.child_by_field_name("body").unwrap_or(node);
             let body_txt = body.utf8_text(bytes).unwrap_or("").trim();
-            let inner = body_txt.trim_matches(|c| c == '{' || c == '}' || c == ':').trim();
+            let inner = body_txt
+                .trim_matches(|c| c == '{' || c == '}' || c == ':')
+                .trim();
             if inner.is_empty() || inner == "pass" || inner == "..." {
                 out.push(
                     Finding::new(
@@ -183,7 +185,8 @@ fn check_type_escapes(
     let kind = node.kind();
     match file.language {
         Language::TypeScript | Language::JavaScript => {
-            if kind == "as_expression" && (txt.ends_with("as any") || txt.contains("as unknown as")) {
+            if kind == "as_expression" && (txt.ends_with("as any") || txt.contains("as unknown as"))
+            {
                 out.push(
                     Finding::new(
                         "CK_SLOP_TYPE_ESCAPE",
@@ -277,7 +280,8 @@ fn check_async_and_leaks(ctx: &AsyncScanCtx<'_>, out: &mut Vec<Finding>) {
     }
 
     // HTTP client without timeout
-    let no_timeout_hit = (txt.starts_with("reqwest::get(") || txt.starts_with("reqwest::blocking::get("))
+    let no_timeout_hit = (txt.starts_with("reqwest::get(")
+        || txt.starts_with("reqwest::blocking::get("))
         || (txt.starts_with("http.Get(") || txt.starts_with("http.Post("))
         || ((txt.starts_with("requests.get(") || txt.starts_with("requests.post("))
             && !txt.contains("timeout="))
@@ -298,7 +302,9 @@ fn check_async_and_leaks(ctx: &AsyncScanCtx<'_>, out: &mut Vec<Finding>) {
     }
 
     // Blocking call inside async function
-    if let Some((_, _, fn_sym)) = async_ranges.iter().find(|(s, e, _)| line >= *s && line <= *e)
+    if let Some((_, _, fn_sym)) = async_ranges
+        .iter()
+        .find(|(s, e, _)| line >= *s && line <= *e)
         && (txt.starts_with("std::fs::")
             || txt.starts_with("std::thread::sleep(")
             || txt.starts_with("fs.readFileSync(")
@@ -319,10 +325,7 @@ fn check_async_and_leaks(ctx: &AsyncScanCtx<'_>, out: &mut Vec<Finding>) {
     }
 
     // Unbounded spawn inside loop
-    if in_loop
-        && (txt.starts_with("tokio::spawn(")
-            || txt.starts_with("Promise.all("))
-    {
+    if in_loop && (txt.starts_with("tokio::spawn(") || txt.starts_with("Promise.all(")) {
         out.push(
             Finding::new(
                 "CK_SLOP_UNBOUNDED_SPAWN",
@@ -365,7 +368,8 @@ fn check_hygiene(
     cfg: &Config,
     out: &mut Vec<Finding>,
 ) {
-    if kind == "macro_invocation" && (txt.starts_with("todo!") || txt.starts_with("unimplemented!")) {
+    if kind == "macro_invocation" && (txt.starts_with("todo!") || txt.starts_with("unimplemented!"))
+    {
         out.push(
             Finding::new(
                 "CK_SLOP_STUB_HANDLER",
@@ -501,7 +505,10 @@ fn check_unwired_env(
                     Blade::Slop,
                     Severity::Info,
                     Span::lines(&file.path, tok.line, tok.line).with_symbol(tok.token.clone()),
-                    format!("env var `{}` read in code is missing from `.env.example`", tok.token),
+                    format!(
+                        "env var `{}` read in code is missing from `.env.example`",
+                        tok.token
+                    ),
                     "Document the required/optional env variable in `.env.example`.",
                 )
                 .with_impact(25.0),
@@ -520,7 +527,11 @@ mod tests {
     fn catches_slop_patterns_cleanly() {
         let dir = TempDir::new().unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
-        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname=\"s\"\nversion=\"0.1.0\"\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname=\"s\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
         std::fs::write(
             dir.path().join("src/lib.rs"),
             r#"
@@ -546,7 +557,11 @@ pub fn bad_unsafe() {
         let graph = Graph::build(&model);
         let findings = analyze(&model, &graph, &cfg, None).unwrap();
 
-        assert!(findings.iter().any(|f| f.rule == "CK_SLOP_BLOCKING_IN_ASYNC"));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "CK_SLOP_BLOCKING_IN_ASYNC")
+        );
         assert!(findings.iter().any(|f| f.rule == "CK_SLOP_EMPTY_CATCH"));
         assert!(findings.iter().any(|f| f.rule == "CK_SLOP_STUB_HANDLER"));
         assert!(findings.iter().any(|f| f.rule == "CK_SLOP_TYPE_ESCAPE"));

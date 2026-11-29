@@ -65,7 +65,11 @@ impl Baseline {
                 );
             }
             let value: u64 = parts[3].parse().with_context(|| {
-                format!("{BASELINE_FILE}:{}: invalid integer '{}'", idx + 1, parts[3])
+                format!(
+                    "{BASELINE_FILE}:{}: invalid integer '{}'",
+                    idx + 1,
+                    parts[3]
+                )
             })?;
             entries.insert(
                 BaselineKey {
@@ -151,11 +155,8 @@ impl Baseline {
     #[must_use]
     pub fn merge_three_way(base: &Self, ours: &Self, theirs: &Self) -> Self {
         let mut out = BTreeMap::new();
-        let all_keys: BTreeSet<&BaselineKey> = ours
-            .entries
-            .keys()
-            .chain(theirs.entries.keys())
-            .collect();
+        let all_keys: BTreeSet<&BaselineKey> =
+            ours.entries.keys().chain(theirs.entries.keys()).collect();
         for key in all_keys {
             let val = match (
                 base.entries.get(key),

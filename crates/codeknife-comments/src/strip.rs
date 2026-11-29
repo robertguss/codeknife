@@ -90,7 +90,9 @@ pub fn apply_edits_verified(
         }
     }
     let Some(tree) = parse_source(lang, path, &out) else {
-        return Err(format!("{path}: failed to re-parse after comment stripping"));
+        return Err(format!(
+            "{path}: failed to re-parse after comment stripping"
+        ));
     };
     if tree.root_node().has_error() {
         return Err(format!(

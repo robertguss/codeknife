@@ -14,7 +14,11 @@ pub mod walker;
 
 pub use config::{ArchConfig, Config, Strictness};
 pub use coverage::CoverageReport;
-pub use finding::{AsciiPicture, Blade, Finding, PrRiskBrief, RelatedSpan, RunReport, Severity, Span, TextEdit};
+pub use finding::{
+    AsciiPicture, Blade, Finding, PrRiskBrief, RelatedSpan, RunReport, Severity, Span, TextEdit,
+};
 pub use graph::{CohesionCluster, Graph};
 pub use ir::MetricsIr;
-pub use model::{CodeModel, FileId, Item, ItemId, ItemKind, Language, ModuleTree, NewNode, NodeId, Visibility};
+pub use model::{
+    CodeModel, FileId, Item, ItemId, ItemKind, Language, ModuleTree, NewNode, NodeId, Visibility,
+};

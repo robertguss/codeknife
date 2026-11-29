@@ -36,8 +36,8 @@ impl MutateCache {
         if !p.exists() {
             return Ok(Self::default());
         }
-        let raw = std::fs::read_to_string(&p)
-            .with_context(|| format!("reading {}", p.display()))?;
+        let raw =
+            std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
         Ok(serde_json::from_str(&raw).unwrap_or_default())
     }
 
@@ -51,7 +51,13 @@ impl MutateCache {
     }
 
     #[must_use]
-    pub fn site_key(file: &str, fn_symbol: &str, line: usize, original: &str, replacement: &str) -> String {
+    pub fn site_key(
+        file: &str,
+        fn_symbol: &str,
+        line: usize,
+        original: &str,
+        replacement: &str,
+    ) -> String {
         let raw = format!("{file}\t{fn_symbol}\t{line}\t{original}\t{replacement}");
         xxh3_hex(raw.as_bytes())
     }

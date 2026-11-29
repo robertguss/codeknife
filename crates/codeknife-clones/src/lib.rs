@@ -44,7 +44,12 @@ pub fn analyze(
     let mut res = ClonesResult::default();
 
     find_ast_clones(&fragments, cfg, threshold, changed_files, &mut res);
-    find_dto_shape_clones(model, cfg.thresholds.dto_field_overlap, changed_files, &mut res.findings);
+    find_dto_shape_clones(
+        model,
+        cfg.thresholds.dto_field_overlap,
+        changed_files,
+        &mut res.findings,
+    );
     if let Some(changed) = changed_files {
         find_reinvented_helpers(&fragments, changed, &mut res.findings);
     }
@@ -78,7 +83,9 @@ fn collect_fragments(model: &CodeModel, cfg: &Config) -> Vec<Fragment> {
             }
         }
         for blk in &item.statement_blocks {
-            if blk.line_count >= cfg.thresholds.clone_min_lines && blk.node_count >= cfg.thresholds.clone_min_nodes {
+            if blk.line_count >= cfg.thresholds.clone_min_lines
+                && blk.node_count >= cfg.thresholds.clone_min_nodes
+            {
                 let shingles = build_shingles(&blk.norm_tokens);
                 if !shingles.is_empty() {
                     let sig = minhash_sig(&shingles);
@@ -114,7 +121,9 @@ fn build_shingles(tokens: &[String]) -> HashSet<u64> {
 fn minhash_sig(shingles: &HashSet<u64>) -> [u64; MINHASH_LEN] {
     let mut sig = [u64::MAX; MINHASH_LEN];
     for (i, slot) in sig.iter_mut().enumerate() {
-        let seed = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
+        let seed = (i as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(1);
         let mut min_v = u64::MAX;
         for &s in shingles {
             let mixed = s.wrapping_mul(seed) ^ (s >> 17);
@@ -220,7 +229,11 @@ fn find_ast_clones(
         }
 
         // Rule-of-Three noise filter: 2-copy matches require larger footprint (>= 12 lines)
-        let min_lines = group.iter().map(|&i| frags[i].line_count).min().unwrap_or(0);
+        let min_lines = group
+            .iter()
+            .map(|&i| frags[i].line_count)
+            .min()
+            .unwrap_or(0);
         if group.len() == 2 && min_lines < cfg.thresholds.clone_min_lines.max(12) {
             continue;
         }
@@ -238,13 +251,21 @@ fn find_ast_clones(
             .map(|&i| RelatedSpan {
                 file: frags[i].file.clone(),
                 line: frags[i].start_line,
-                label: format!("similar {} ({} lines)", frags[i].symbol, frags[i].line_count),
+                label: format!(
+                    "similar {} ({} lines)",
+                    frags[i].symbol, frags[i].line_count
+                ),
             })
             .collect();
 
         let locs: Vec<String> = group
             .iter()
-            .map(|&i| format!("{}:{}-{}", frags[i].file, frags[i].start_line, frags[i].end_line))
+            .map(|&i| {
+                format!(
+                    "{}:{}-{}",
+                    frags[i].file, frags[i].start_line, frags[i].end_line
+                )
+            })
             .collect();
         res.cluster_metrics.push(CloneClusterMetric {
             signature: format!("{:016x}", primary.sig[0]),
@@ -283,8 +304,10 @@ fn find_dto_shape_clones(
         .items
         .iter()
         .filter(|i| {
-            matches!(i.kind, ItemKind::Struct | ItemKind::Class | ItemKind::Interface)
-                && i.fields.len() >= 3
+            matches!(
+                i.kind,
+                ItemKind::Struct | ItemKind::Class | ItemKind::Interface
+            ) && i.fields.len() >= 3
                 && !i.is_test
         })
         .collect();
@@ -338,11 +361,7 @@ fn find_dto_shape_clones(
     }
 }
 
-fn find_reinvented_helpers(
-    frags: &[Fragment],
-    changed: &BTreeSet<String>,
-    out: &mut Vec<Finding>,
-) {
+fn find_reinvented_helpers(frags: &[Fragment], changed: &BTreeSet<String>, out: &mut Vec<Finding>) {
     let changed_fns: Vec<&Fragment> = frags
         .iter()
         .filter(|f| f.is_whole_fn && changed.contains(&f.file))
@@ -455,6 +474,11 @@ export function processInvoiceB(rows: number[], mult: number): number {
         let mut changed = BTreeSet::new();
         changed.insert("src/b.ts".into());
         let diff_res = analyze(&model, &cfg, Some(&changed), None).unwrap();
-        assert!(diff_res.findings.iter().any(|f| f.rule == "CK_CLONE_REINVENTED_HELPER"));
+        assert!(
+            diff_res
+                .findings
+                .iter()
+                .any(|f| f.rule == "CK_CLONE_REINVENTED_HELPER")
+        );
     }
 }

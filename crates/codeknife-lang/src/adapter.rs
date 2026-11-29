@@ -7,7 +7,7 @@ use anyhow::Result;
 use codeknife_core::config::Config;
 use codeknife_core::model::{
     BoundaryToken, CodeModel, FileId, ImportEdge, Item, ItemId, ItemKind, Language, ModuleTree,
-    NewNode, NodeId, NodeKind, ParamInfo, RawComment, Reference, RefKind, SourceFile,
+    NewNode, NodeId, NodeKind, ParamInfo, RawComment, RefKind, Reference, SourceFile,
     StatementBlock, Suppression, TestUnit, Visibility, WrapperKind,
 };
 use codeknife_core::walker::{build_excludes, is_generated_source, walk_source_files};
@@ -55,8 +55,14 @@ pub struct ExtractedItem {
 
 #[derive(Debug, Clone)]
 pub enum ExtractedWrapper {
-    Forwarder { target_name: String },
-    FieldAccessor { owner_name: String, field_name: String, mutable: bool },
+    Forwarder {
+        target_name: String,
+    },
+    FieldAccessor {
+        owner_name: String,
+        field_name: String,
+        mutable: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -256,10 +262,7 @@ pub fn build_code_model_for_files(
 
     for (new_fid, mut row) in rows.into_iter().enumerate() {
         let file_id = FileId(new_fid as u32);
-        let parent_node = row
-            .pkg_idx
-            .map(|i| pkg_nodes[i])
-            .unwrap_or(NodeId(0));
+        let parent_node = row.pkg_idx.map(|i| pkg_nodes[i]).unwrap_or(NodeId(0));
 
         let module_id = model.tree.add_node(NewNode {
             kind: NodeKind::Module,
@@ -268,7 +271,8 @@ pub fn build_code_model_for_files(
             parent: parent_node,
             dir_path: row.extracted.module_dir.clone(),
             language: Some(row.language),
-            is_library_root: row.extracted.is_entry_file && row.pkg_idx.is_some_and(|i| packages[i].is_library_root),
+            is_library_root: row.extracted.is_entry_file
+                && row.pkg_idx.is_some_and(|i| packages[i].is_library_root),
         });
 
         let total_lines = row.source.lines().count().max(1);
@@ -357,7 +361,13 @@ pub fn build_code_model_for_files(
         }
 
         for r in row.extracted.references {
-            pending_refs.push((base_item_idx(&r, base_item_id), r, module_id, file_id, row.rel_path.clone()));
+            pending_refs.push((
+                base_item_idx(&r, base_item_id),
+                r,
+                module_id,
+                file_id,
+                row.rel_path.clone(),
+            ));
         }
         for imp in row.extracted.imports {
             raw_imports.push((file_id, module_id, row.rel_path.clone(), imp));
@@ -369,7 +379,13 @@ pub fn build_code_model_for_files(
     }
 
     model.rebuild_indices();
-    link_owners_wrappers_and_refs(&mut model, pending_wrappers, pending_refs, raw_imports, pending_tests);
+    link_owners_wrappers_and_refs(
+        &mut model,
+        pending_wrappers,
+        pending_refs,
+        raw_imports,
+        pending_tests,
+    );
     Ok(model)
 }
 
@@ -411,7 +427,11 @@ fn link_owners_wrappers_and_refs(
     for item in &model.items {
         if matches!(
             item.kind,
-            ItemKind::Struct | ItemKind::Class | ItemKind::Enum | ItemKind::Trait | ItemKind::Interface
+            ItemKind::Struct
+                | ItemKind::Class
+                | ItemKind::Enum
+                | ItemKind::Trait
+                | ItemKind::Interface
         ) {
             type_by_mod_name.insert((item.module, item.name.clone()), item.id);
             type_by_name.entry(item.name.clone()).or_insert(item.id);
@@ -455,8 +475,12 @@ fn link_owners_wrappers_and_refs(
     for (wid, mod_id, w) in pending_wrappers {
         match w {
             ExtractedWrapper::Forwarder { target_name } => {
-                if let Some(tid) = resolve_target_item(model, mod_id, None, &target_name, &imports_by_file, None) {
-                    model.wrappers.insert(wid, WrapperKind::Forwarder { target: tid });
+                if let Some(tid) =
+                    resolve_target_item(model, mod_id, None, &target_name, &imports_by_file, None)
+                {
+                    model
+                        .wrappers
+                        .insert(wid, WrapperKind::Forwarder { target: tid });
                 }
             }
             ExtractedWrapper::FieldAccessor {
@@ -469,9 +493,13 @@ fn link_owners_wrappers_and_refs(
                     .or_else(|| type_by_name.get(&owner_name))
                     && let Some(&fid) = field_by_owner.get(&(oid, field_name))
                 {
-                    model
-                        .wrappers
-                        .insert(wid, WrapperKind::FieldAccessor { field: fid, mutable });
+                    model.wrappers.insert(
+                        wid,
+                        WrapperKind::FieldAccessor {
+                            field: fid,
+                            mutable,
+                        },
+                    );
                 }
             }
         }

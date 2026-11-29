@@ -30,7 +30,13 @@ fn sloppy_fixture_flags_comments_arch_and_dead_with_exit_1() {
 
     let arch_out = Command::cargo_bin("codeknife")
         .unwrap()
-        .args(["--path", &root.to_string_lossy(), "--format", "json", "arch"])
+        .args([
+            "--path",
+            &root.to_string_lossy(),
+            "--format",
+            "json",
+            "arch",
+        ])
         .output()
         .unwrap();
     assert_eq!(arch_out.status.code(), Some(1));
@@ -47,7 +53,13 @@ fn sloppy_fixture_flags_comments_arch_and_dead_with_exit_1() {
 
     let dead_out = Command::cargo_bin("codeknife")
         .unwrap()
-        .args(["--path", &root.to_string_lossy(), "--format", "json", "dead"])
+        .args([
+            "--path",
+            &root.to_string_lossy(),
+            "--format",
+            "json",
+            "dead",
+        ])
         .output()
         .unwrap();
     assert_eq!(dead_out.status.code(), Some(1));
@@ -55,7 +67,13 @@ fn sloppy_fixture_flags_comments_arch_and_dead_with_exit_1() {
 
     let cmt_out = Command::cargo_bin("codeknife")
         .unwrap()
-        .args(["--path", &root.to_string_lossy(), "--format", "json", "comments"])
+        .args([
+            "--path",
+            &root.to_string_lossy(),
+            "--format",
+            "json",
+            "comments",
+        ])
         .output()
         .unwrap();
     assert_eq!(cmt_out.status.code(), Some(1));

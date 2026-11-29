@@ -46,10 +46,7 @@ pub struct CoverageReport {
 impl CoverageReport {
     /// Auto-discovers standard coverage artifacts when no explicit `--coverage` path is supplied.
     pub fn discover(root: &Path, configured_paths: &[String]) -> Result<Option<Self>> {
-        let mut candidates: Vec<PathBuf> = configured_paths
-            .iter()
-            .map(|p| root.join(p))
-            .collect();
+        let mut candidates: Vec<PathBuf> = configured_paths.iter().map(|p| root.join(p)).collect();
         candidates.extend([
             root.join("lcov.info"),
             root.join("coverage/lcov.info"),
@@ -145,7 +142,15 @@ fn parse_lcov(content: &str, root: &Path) -> Result<CoverageReport> {
         } else if let Some(da) = line.strip_prefix("DA:") {
             if let Some(ref f) = current_file
                 && let Some((ln_s, hits_s)) = da.split_once(',')
-                && let (Ok(ln), Ok(hits)) = (ln_s.trim().parse::<usize>(), hits_s.split(',').next().unwrap_or("0").trim().parse::<u64>())
+                && let (Ok(ln), Ok(hits)) = (
+                    ln_s.trim().parse::<usize>(),
+                    hits_s
+                        .split(',')
+                        .next()
+                        .unwrap_or("0")
+                        .trim()
+                        .parse::<u64>(),
+                )
             {
                 let entry = files.entry(f.clone()).or_default();
                 let prev = entry.lines.entry(ln).or_insert(0);
@@ -356,7 +361,10 @@ mod tests {
         let lcov = "SF:/repo/src/a.rs\nDA:10,3\nDA:11,0\nend_of_record\n";
         let r = CoverageReport::parse(lcov, Path::new("lcov.info"), root).unwrap();
         assert_eq!(r.format_name, "lcov");
-        assert_eq!(r.lookup("src/a.rs").unwrap().function_coverage(10, 11), Some(0.5));
+        assert_eq!(
+            r.lookup("src/a.rs").unwrap().function_coverage(10, 11),
+            Some(0.5)
+        );
 
         // 2. Go coverprofile
         let gocov = "mode: set\ngithub.com/acme/app/pkg/srv.go:20.2,22.10 2 1\ngithub.com/acme/app/pkg/srv.go:23.2,23.10 1 0\n";
@@ -369,18 +377,27 @@ mod tests {
         let llvm = r#"{"data":[{"files":[{"filename":"/repo/src/lib.rs","segments":[[5,1,2,true,true,false],[6,1,0,true,true,false]]}]}]}"#;
         let r = CoverageReport::parse(llvm, Path::new("llvm.json"), root).unwrap();
         assert_eq!(r.format_name, "llvm-cov-json");
-        assert_eq!(r.lookup("src/lib.rs").unwrap().function_coverage(5, 6), Some(0.5));
+        assert_eq!(
+            r.lookup("src/lib.rs").unwrap().function_coverage(5, 6),
+            Some(0.5)
+        );
 
         // 4. Istanbul / V8 JSON
         let istanbul = r#"{"/repo/src/index.ts":{"statementMap":{"0":{"start":{"line":4},"end":{"line":4}},"1":{"start":{"line":5},"end":{"line":5}}},"s":{"0":5,"1":0}}}"#;
         let r = CoverageReport::parse(istanbul, Path::new("coverage-final.json"), root).unwrap();
         assert_eq!(r.format_name, "istanbul-json");
-        assert_eq!(r.lookup("src/index.ts").unwrap().function_coverage(4, 5), Some(0.5));
+        assert_eq!(
+            r.lookup("src/index.ts").unwrap().function_coverage(4, 5),
+            Some(0.5)
+        );
 
         // 5. Cobertura XML
         let cob = r#"<coverage><packages><package><classes><class filename="app/calc.py"><lines><line number="8" hits="1"/><line number="9" hits="0"/></lines></class></classes></package></packages></coverage>"#;
         let r = CoverageReport::parse(cob, Path::new("coverage.xml"), root).unwrap();
         assert_eq!(r.format_name, "cobertura-xml");
-        assert_eq!(r.lookup("app/calc.py").unwrap().function_coverage(8, 9), Some(0.5));
+        assert_eq!(
+            r.lookup("app/calc.py").unwrap().function_coverage(8, 9),
+            Some(0.5)
+        );
     }
 }

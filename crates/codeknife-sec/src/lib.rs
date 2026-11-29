@@ -9,7 +9,10 @@ use codeknife_lang::parse_source;
 use tree_sitter::{Node, Tree};
 
 /// Runs AST security checks across all non-test source files.
-pub fn analyze(model: &CodeModel, changed_files: Option<&BTreeSet<String>>) -> Result<Vec<Finding>> {
+pub fn analyze(
+    model: &CodeModel,
+    changed_files: Option<&BTreeSet<String>>,
+) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
 
     for file in &model.files {
@@ -29,12 +32,7 @@ pub fn analyze(model: &CodeModel, changed_files: Option<&BTreeSet<String>>) -> R
     Ok(findings)
 }
 
-fn scan_security_ast(
-    model: &CodeModel,
-    file: &SourceFile,
-    tree: &Tree,
-    out: &mut Vec<Finding>,
-) {
+fn scan_security_ast(model: &CodeModel, file: &SourceFile, tree: &Tree, out: &mut Vec<Finding>) {
     let bytes = file.source.as_bytes();
     let test_ranges: Vec<(usize, usize)> = model
         .items
@@ -137,7 +135,9 @@ fn scan_security_ast(
         }
 
         // 6. CORS wildcard + credentials
-        if (txt.contains("Access-Control-Allow-Origin") && txt.contains('*') && txt.contains("Credentials"))
+        if (txt.contains("Access-Control-Allow-Origin")
+            && txt.contains('*')
+            && txt.contains("Credentials"))
             || (txt.contains("origin: '*'") && txt.contains("credentials: true"))
             || (txt.contains("allow_origins=[\"*\"]") && txt.contains("allow_credentials=True"))
         {
@@ -179,7 +179,9 @@ fn is_interpolated_sql(kind: &str, txt: &str) -> bool {
     }
     match kind {
         "template_string" => txt.contains("${"),
-        "macro_invocation" => txt.starts_with("format!") && (txt.contains("{}") || txt.contains('{')),
+        "macro_invocation" => {
+            txt.starts_with("format!") && (txt.contains("{}") || txt.contains('{'))
+        }
         "binary_expression" => txt.contains('+'),
         "string" => txt.starts_with("f\"") || txt.starts_with("f'") || txt.contains("%s"),
         _ => false,
@@ -199,8 +201,12 @@ fn is_cmd_injection(lang: Language, kind: &str, txt: &str) -> bool {
             (txt.starts_with("child_process.exec(") || txt.starts_with("exec("))
                 && (txt.contains("${") || txt.contains('+'))
         }
-        Language::Go => txt.starts_with("exec.Command(\"sh\"") && txt.contains("-c") && txt.contains('+'),
-        Language::Rust => txt.contains("Command::new(\"sh\")") && txt.contains("-c") && txt.contains("format!"),
+        Language::Go => {
+            txt.starts_with("exec.Command(\"sh\"") && txt.contains("-c") && txt.contains('+')
+        }
+        Language::Rust => {
+            txt.contains("Command::new(\"sh\")") && txt.contains("-c") && txt.contains("format!")
+        }
     }
 }
 
@@ -271,14 +277,27 @@ fn detect_secret_literal(raw: &str) -> Option<&'static str> {
 
 fn classify_route_registration(txt: &str) -> Option<(String, bool)> {
     let first_line = txt.lines().next().unwrap_or(txt).trim();
-    let is_route = [".get(", ".post(", ".put(", ".delete(", ".patch(", ".Get(", ".Post(", "@app.get", "@app.post", "@router.get", "@router.post"]
-        .iter()
-        .any(|m| first_line.contains(m));
+    let is_route = [
+        ".get(",
+        ".post(",
+        ".put(",
+        ".delete(",
+        ".patch(",
+        ".Get(",
+        ".Post(",
+        "@app.get",
+        "@app.post",
+        "@router.get",
+        "@router.post",
+    ]
+    .iter()
+    .any(|m| first_line.contains(m));
     if !is_route || (!txt.contains("\"/") && !txt.contains("'/")) {
         return None;
     }
     let lower = txt.to_ascii_lowercase();
-    let is_public = lower.contains("public") || lower.contains("/health") || lower.contains("/login");
+    let is_public =
+        lower.contains("public") || lower.contains("/health") || lower.contains("/login");
     if is_public {
         return None;
     }

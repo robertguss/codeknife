@@ -84,7 +84,9 @@ pub fn classify_comment(
     if is_apology_sermon(comment, &lower, cfg.comments.max_inline_prose_lines) {
         return ClassifiedComment {
             class: CommentClass::ApologySermon,
-            reason: "workaround or fear sermon — reshape the symbol or encode invariant in types/tests".into(),
+            reason:
+                "workaround or fear sermon — reshape the symbol or encode invariant in types/tests"
+                    .into(),
             strippable: false,
         };
     }
@@ -193,7 +195,11 @@ fn is_keep_listed(
 
 fn contains_issue_ref(lower: &str) -> bool {
     for (idx, _) in lower.match_indices('#') {
-        if lower[idx + 1..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        if lower[idx + 1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+        {
             return true;
         }
     }

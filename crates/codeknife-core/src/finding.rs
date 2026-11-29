@@ -184,7 +184,10 @@ impl Finding {
     ) -> Self {
         let rule_s = rule.into();
         let sym = location.symbol.as_deref().unwrap_or("-");
-        let key_src = format!("{}\t{}\t{}\t{}", rule_s, location.file, sym, location.start_line);
+        let key_src = format!(
+            "{}\t{}\t{}\t{}",
+            rule_s, location.file, sym, location.start_line
+        );
         let id = crate::hash::xxh3_hex(key_src.as_bytes());
         Self {
             id,

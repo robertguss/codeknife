@@ -14,4 +14,5 @@ gix.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+codeknife-lang.workspace = true
 tempfile.workspace = true

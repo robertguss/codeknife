@@ -174,7 +174,13 @@ pub fn check_shape_and_cohesion(
     }
 
     // 3. LCOM4 Low-Cohesion Split Hints on large classes/structs
-    check_lcom4_cohesion(model, graph, t.warn_file_lines, changed_files, &mut findings);
+    check_lcom4_cohesion(
+        model,
+        graph,
+        t.warn_file_lines,
+        changed_files,
+        &mut findings,
+    );
 
     // 4. Anti-Gaming: Fake Split detection (chains of >=3 private 1-caller helpers with >=4 params)
     check_fake_splits(model, graph, changed_files, &mut findings);
@@ -237,7 +243,10 @@ fn check_lcom4_cohesion(
                         owner.name,
                         clusters.len()
                     ),
-                    format!("Split along natural cohesion seams: {}", summary.join(" | ")),
+                    format!(
+                        "Split along natural cohesion seams: {}",
+                        summary.join(" | ")
+                    ),
                 )
                 .with_impact(65.0)
                 .with_metric(clusters.len() as f64),
@@ -279,15 +288,12 @@ fn check_fake_splits(
             let Some(callees) = graph.outbound_calls.get(&cur) else {
                 break;
             };
-            let next = callees
-                .iter()
-                .copied()
-                .find(|&c| {
-                    c != cur
-                        && !chain.contains(&c)
-                        && model.item(c).module == item.module
-                        && is_suspicious_helper(c)
-                });
+            let next = callees.iter().copied().find(|&c| {
+                c != cur
+                    && !chain.contains(&c)
+                    && model.item(c).module == item.module
+                    && is_suspicious_helper(c)
+            });
             match next {
                 Some(n) => {
                     chain.push(n);
@@ -300,7 +306,10 @@ fn check_fake_splits(
             for &id in &chain {
                 flagged.insert(id);
             }
-            let names: Vec<String> = chain.iter().map(|&id| model.item(id).name.clone()).collect();
+            let names: Vec<String> = chain
+                .iter()
+                .map(|&id| model.item(id).name.clone())
+                .collect();
             out.push(
                 Finding::new(
                     "CK_ARCH_FAKE_SPLIT",

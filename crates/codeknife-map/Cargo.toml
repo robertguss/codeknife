@@ -8,9 +8,11 @@ description = "CodeKnife component: codeknife-map"
 
 [dependencies]
 anyhow.workspace = true
+codeknife-arch.workspace = true
 codeknife-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+codeknife-lang.workspace = true
 tempfile.workspace = true

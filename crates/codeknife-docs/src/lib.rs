@@ -87,7 +87,12 @@ pub fn analyze(
             // 2. Inline code spans: paths, qualified symbols, CLI flags, and project commands
             for cap in code_re.captures_iter(line) {
                 let span_txt = cap[1].trim();
-                if span_txt.is_empty() || span_txt.contains(' ') && !span_txt.starts_with("npm run ") && !span_txt.starts_with("just ") && !span_txt.starts_with("make ") {
+                if span_txt.is_empty()
+                    || span_txt.contains(' ')
+                        && !span_txt.starts_with("npm run ")
+                        && !span_txt.starts_with("just ")
+                        && !span_txt.starts_with("make ")
+                {
                     check_cli_command_flags(span_txt, &rel, ln, opts, &mut findings);
                     continue;
                 }
@@ -142,7 +147,10 @@ fn collect_markdown_files(root: &Path) -> Vec<(std::path::PathBuf, String)> {
         .git_ignore(true)
         .filter_entry(|e| {
             let n = e.file_name().to_string_lossy();
-            !matches!(n.as_ref(), "target" | "node_modules" | ".git" | "vendor" | ".codeknife")
+            !matches!(
+                n.as_ref(),
+                "target" | "node_modules" | ".git" | "vendor" | ".codeknife"
+            )
         })
         .build();
     for entry in walker.flatten() {
@@ -150,7 +158,10 @@ fn collect_markdown_files(root: &Path) -> Vec<(std::path::PathBuf, String)> {
             && entry.path().extension().and_then(|s| s.to_str()) == Some("md")
             && let Ok(rel) = entry.path().strip_prefix(root)
         {
-            out.push((entry.path().to_path_buf(), rel.to_string_lossy().replace('\\', "/")));
+            out.push((
+                entry.path().to_path_buf(),
+                rel.to_string_lossy().replace('\\', "/"),
+            ));
         }
     }
     out.sort_by(|a, b| a.1.cmp(&b.1));
@@ -182,7 +193,9 @@ fn collect_project_scripts(root: &Path) -> ProjectScripts {
     if let Ok(raw) = std::fs::read_to_string(root.join("justfile")) {
         ps.has_justfile = true;
         for line in raw.lines() {
-            if !line.starts_with(' ') && !line.starts_with('\t') && !line.starts_with('#')
+            if !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && !line.starts_with('#')
                 && let Some((name, _)) = line.split_once(':')
             {
                 let clean = name.split_whitespace().next().unwrap_or("");
@@ -195,7 +208,9 @@ fn collect_project_scripts(root: &Path) -> ProjectScripts {
     if let Ok(raw) = std::fs::read_to_string(root.join("Makefile")) {
         ps.has_makefile = true;
         for line in raw.lines() {
-            if !line.starts_with('\t') && !line.starts_with('#') && !line.starts_with('.')
+            if !line.starts_with('\t')
+                && !line.starts_with('#')
+                && !line.starts_with('.')
                 && let Some((name, _)) = line.split_once(':')
             {
                 let clean = name.trim();
@@ -315,7 +330,11 @@ fn looks_like_repo_path(s: &str) -> bool {
         || s.starts_with("crates/")
         || s.starts_with("tests/")
         || s.starts_with("./"))
-        && (s.contains('/') || s.ends_with(".rs") || s.ends_with(".ts") || s.ends_with(".py") || s.ends_with(".go"))
+        && (s.contains('/')
+            || s.ends_with(".rs")
+            || s.ends_with(".ts")
+            || s.ends_with(".py")
+            || s.ends_with(".go"))
 }
 
 fn is_placeholder_path(s: &str) -> bool {
@@ -350,7 +369,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/lib.rs"), "pub fn active_fn() {}\n").unwrap();
-        std::fs::write(dir.path().join("package.json"), r#"{"scripts":{"test":"vitest"}}"#).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"test":"vitest"}}"#,
+        )
+        .unwrap();
         std::fs::write(
             dir.path().join("README.md"),
             "See `src/missing_file.rs` and `Ghost::old_fn` or run `npm run nonexistent` or `codeknife check --bad-flag`.\n",

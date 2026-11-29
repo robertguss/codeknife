@@ -40,7 +40,14 @@ pub fn collect_manifests(root: &Path) -> ManifestInventory {
             let n = e.file_name().to_string_lossy();
             !matches!(
                 n.as_ref(),
-                "target" | "node_modules" | ".git" | "vendor" | "dist" | "build" | ".venv" | ".codeknife"
+                "target"
+                    | "node_modules"
+                    | ".git"
+                    | "vendor"
+                    | "dist"
+                    | "build"
+                    | ".venv"
+                    | ".codeknife"
             )
         })
         .build();
@@ -63,7 +70,12 @@ pub fn collect_manifests(root: &Path) -> ManifestInventory {
             "Cargo.toml" => parse_cargo_toml(&abs, &rel_str, &mut inv.declared),
             "Cargo.lock" => parse_cargo_lock(&abs, &rel_str, &mut inv.duplicates),
             "package.json" => parse_package_json(&abs, &rel_str, &mut inv.declared),
-            "package-lock.json" => parse_npm_lock(&abs, &rel_str, &mut inv.duplicates, &mut inv.npm_lifecycle_scripts),
+            "package-lock.json" => parse_npm_lock(
+                &abs,
+                &rel_str,
+                &mut inv.duplicates,
+                &mut inv.npm_lifecycle_scripts,
+            ),
             "pyproject.toml" => parse_pyproject(&abs, &rel_str, &mut inv.declared),
             "requirements.txt" => parse_requirements_txt(&abs, &rel_str, &mut inv.declared),
             "go.mod" => parse_go_mod(&abs, &rel_str, &mut inv.declared),
@@ -128,7 +140,10 @@ fn parse_cargo_lock(abs: &Path, rel: &str, dups: &mut Vec<DuplicateMajor>) {
         {
             let ver = rest.trim_matches('"');
             let major = ver.split('.').next().unwrap_or(ver).to_string();
-            versions_by_pkg.entry(name.clone()).or_default().insert(major);
+            versions_by_pkg
+                .entry(name.clone())
+                .or_default()
+                .insert(major);
         }
     }
     for (name, majors) in versions_by_pkg {
@@ -190,10 +205,7 @@ fn parse_npm_lock(
             if path_key.is_empty() {
                 continue;
             }
-            let pkg_name = path_key
-                .rsplit("node_modules/")
-                .next()
-                .unwrap_or(path_key);
+            let pkg_name = path_key.rsplit("node_modules/").next().unwrap_or(path_key);
             if let Some(ver) = meta.get("version").and_then(|v| v.as_str()) {
                 let major = ver.split('.').next().unwrap_or(ver).to_string();
                 versions_by_pkg

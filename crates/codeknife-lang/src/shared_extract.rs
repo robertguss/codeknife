@@ -18,7 +18,14 @@ pub fn find_manifest_dirs(root: &Path, filename: &str) -> Vec<std::path::PathBuf
             let name = entry.file_name().to_string_lossy();
             !matches!(
                 name.as_ref(),
-                "target" | "node_modules" | ".git" | "vendor" | "dist" | "build" | ".venv" | "__pycache__"
+                "target"
+                    | "node_modules"
+                    | ".git"
+                    | "vendor"
+                    | "dist"
+                    | "build"
+                    | ".venv"
+                    | "__pycache__"
             )
         })
         .build();
@@ -215,7 +222,8 @@ pub fn detect_guarded_params(body: Node<'_>, src: &[u8], param_names: &[String])
             && let Ok(txt) = child.utf8_text(src)
         {
             let header = txt.lines().next().unwrap_or("");
-            let is_early_exit = txt.contains("return") || txt.contains("throw ") || txt.contains("raise ");
+            let is_early_exit =
+                txt.contains("return") || txt.contains("throw ") || txt.contains("raise ");
             if is_early_exit {
                 for p in param_names {
                     if contains_ident(header, p)
@@ -295,8 +303,10 @@ pub fn collect_ast_mutations(
             let kind = node.kind();
 
             // 1. Binary comparison / boolean flips
-            if matches!(kind, "binary_expression" | "boolean_operator" | "comparison_operator")
-                && let Some(op_node) = find_operator_child(node)
+            if matches!(
+                kind,
+                "binary_expression" | "boolean_operator" | "comparison_operator"
+            ) && let Some(op_node) = find_operator_child(node)
                 && let Ok(op_txt) = op_node.utf8_text(bytes)
             {
                 let (mut_op, repl) = match op_txt {
@@ -432,7 +442,12 @@ fn return_default_replacement(raw: &str, lang: Language) -> Option<String> {
                 Some("return Ok(Default::default());".into())
             } else if t.starts_with("return Some(") {
                 Some("return None;".into())
-            } else if t.contains("true") || t.contains("false") || t.contains("==") || t.contains(">") || t.contains("<") {
+            } else if t.contains("true")
+                || t.contains("false")
+                || t.contains("==")
+                || t.contains(">")
+                || t.contains("<")
+            {
                 Some("return false;".into())
             } else if t.ends_with(';') {
                 Some("return Default::default();".into())

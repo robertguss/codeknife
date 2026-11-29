@@ -59,7 +59,9 @@ impl LanguageAdapter for GoAdapter {
         let within = if pkg_rel.is_empty() {
             dir.as_str()
         } else {
-            dir.strip_prefix(pkg_rel).unwrap_or(&dir).trim_start_matches('/')
+            dir.strip_prefix(pkg_rel)
+                .unwrap_or(&dir)
+                .trim_start_matches('/')
         };
         let module_qual = if within.is_empty() {
             mod_name.to_string()
@@ -170,8 +172,8 @@ impl<'a> GoExtractor<'a> {
                 && let Ok(raw) = path_n.utf8_text(self.src)
             {
                 let spec = raw.trim_matches('"').to_string();
-                let is_internal = spec == self.mod_prefix
-                    || spec.starts_with(&format!("{}/", self.mod_prefix));
+                let is_internal =
+                    spec == self.mod_prefix || spec.starts_with(&format!("{}/", self.mod_prefix));
                 let is_external = !is_internal && spec.contains('.');
                 self.imports.push(ExtractedImport {
                     raw_path: spec,
@@ -206,7 +208,14 @@ impl<'a> GoExtractor<'a> {
                 if ty.kind() == "interface_type" {
                     kind = ItemKind::Interface;
                 } else if ty.kind() == "struct_type" {
-                    collect_go_struct_fields(ty, self.src, &name, self.is_test_file, &mut fields, self.items);
+                    collect_go_struct_fields(
+                        ty,
+                        self.src,
+                        &name,
+                        self.is_test_file,
+                        &mut fields,
+                        self.items,
+                    );
                 }
             }
             self.items.push(ExtractedItem {
@@ -495,7 +504,10 @@ fn collect_go_refs_and_fields(
                 in_test,
             });
         } else if kind == "selector_expression"
-            && let (Some(op), Some(fld)) = (n.child_by_field_name("operand"), n.child_by_field_name("field"))
+            && let (Some(op), Some(fld)) = (
+                n.child_by_field_name("operand"),
+                n.child_by_field_name("field"),
+            )
             && let (Ok(o_txt), Ok(f_txt)) = (op.utf8_text(src), fld.utf8_text(src))
         {
             if recv_var == Some(o_txt) {

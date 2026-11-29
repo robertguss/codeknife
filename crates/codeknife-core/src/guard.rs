@@ -48,13 +48,8 @@ pub fn evaluate_guard(
                 continue;
             }
             for sup in &file.suppressions {
-                if let Some(f) = check_suppression_line(
-                    &file.path,
-                    sup,
-                    current_cfg,
-                    today,
-                    false,
-                ) {
+                if let Some(f) = check_suppression_line(&file.path, sup, current_cfg, today, false)
+                {
                     findings.push(f);
                 }
             }
@@ -80,15 +75,47 @@ fn check_config_loosenings(
     };
     let check_max = |name: &str, old_v: usize, new_v: usize, out: &mut Vec<String>| {
         if new_v > old_v {
-            out.push(format!("{CONFIG_FILE}: `{name}` raised from {old_v} to {new_v}"));
+            out.push(format!(
+                "{CONFIG_FILE}: `{name}` raised from {old_v} to {new_v}"
+            ));
         }
     };
-    check_max("max_file_lines", old_cfg.thresholds.max_file_lines, new_cfg.thresholds.max_file_lines, loosenings);
-    check_max("warn_file_lines", old_cfg.thresholds.warn_file_lines, new_cfg.thresholds.warn_file_lines, loosenings);
-    check_max("max_fn_lines", old_cfg.thresholds.max_fn_lines, new_cfg.thresholds.max_fn_lines, loosenings);
-    check_max("max_cognitive_complexity", old_cfg.thresholds.max_cognitive_complexity, new_cfg.thresholds.max_cognitive_complexity, loosenings);
-    check_max("max_params", old_cfg.thresholds.max_params, new_cfg.thresholds.max_params, loosenings);
-    check_max("max_nesting", old_cfg.thresholds.max_nesting, new_cfg.thresholds.max_nesting, loosenings);
+    check_max(
+        "max_file_lines",
+        old_cfg.thresholds.max_file_lines,
+        new_cfg.thresholds.max_file_lines,
+        loosenings,
+    );
+    check_max(
+        "warn_file_lines",
+        old_cfg.thresholds.warn_file_lines,
+        new_cfg.thresholds.warn_file_lines,
+        loosenings,
+    );
+    check_max(
+        "max_fn_lines",
+        old_cfg.thresholds.max_fn_lines,
+        new_cfg.thresholds.max_fn_lines,
+        loosenings,
+    );
+    check_max(
+        "max_cognitive_complexity",
+        old_cfg.thresholds.max_cognitive_complexity,
+        new_cfg.thresholds.max_cognitive_complexity,
+        loosenings,
+    );
+    check_max(
+        "max_params",
+        old_cfg.thresholds.max_params,
+        new_cfg.thresholds.max_params,
+        loosenings,
+    );
+    check_max(
+        "max_nesting",
+        old_cfg.thresholds.max_nesting,
+        new_cfg.thresholds.max_nesting,
+        loosenings,
+    );
 
     if new_cfg.thresholds.max_crap > old_cfg.thresholds.max_crap {
         loosenings.push(format!(
@@ -185,16 +212,16 @@ fn check_new_and_expired_suppressions(
         let old_text = if let Some(cached) = old_file_cache.get(&file.path) {
             cached.clone()
         } else {
-            let txt = ctx.git.read_file_at_rev(ctx.rev, &file.path)?.unwrap_or_default();
+            let txt = ctx
+                .git
+                .read_file_at_rev(ctx.rev, &file.path)?
+                .unwrap_or_default();
             old_file_cache.insert(file.path.clone(), txt.clone());
             txt
         };
         let mut old_line_counts: HashMap<String, usize> = HashMap::new();
         for sup in &file.suppressions {
-            let count = old_text
-                .lines()
-                .filter(|l| l.contains(&sup.marker))
-                .count();
+            let count = old_text.lines().filter(|l| l.contains(&sup.marker)).count();
             old_line_counts.insert(sup.marker.clone(), count);
         }
         let mut seen_new: HashMap<String, usize> = HashMap::new();
@@ -207,7 +234,10 @@ fn check_new_and_expired_suppressions(
             let old_c = old_line_counts.get(&sup.marker).copied().unwrap_or(0);
             let is_new = cur_idx > old_c;
             if is_new {
-                loosenings.push(format!("{}:{}: added suppression `{}`", file.path, sup.line, sup.marker));
+                loosenings.push(format!(
+                    "{}:{}: added suppression `{}`",
+                    file.path, sup.line, sup.marker
+                ));
             }
             if let Some(f) = check_suppression_line(&file.path, sup, ctx.cfg, ctx.today, is_new) {
                 findings.push(f);
@@ -253,7 +283,10 @@ pub fn check_suppression_line(
                     Blade::Guard,
                     Severity::Error,
                     Span::lines(file, sup.line, sup.line),
-                    format!("inline suppression `{}` expired on {until_date}", sup.marker),
+                    format!(
+                        "inline suppression `{}` expired on {until_date}",
+                        sup.marker
+                    ),
                     "Resolve the underlying issue and remove this expired suppression.",
                 )
                 .with_impact(75.0),
@@ -286,7 +319,10 @@ pub fn check_suppression_line(
                 Blade::Guard,
                 Severity::Error,
                 Span::lines(file, sup.line, sup.line),
-                format!("new suppression `{}` lacks an `until: YYYY-MM-DD` expiry date", sup.marker),
+                format!(
+                    "new suppression `{}` lacks an `until: YYYY-MM-DD` expiry date",
+                    sup.marker
+                ),
                 "Fix the root cause instead, or annotate with `reason: ... until: YYYY-MM-DD`.",
             )
             .with_impact(65.0),

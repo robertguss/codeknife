@@ -62,7 +62,10 @@ pub fn analyze(
     let mut unique_declared: Vec<&DeclaredDep> = Vec::new();
 
     for dep in &inv.declared {
-        let key = (lang_group(dep.ecosystem), dep.name.replace('-', "_").to_ascii_lowercase());
+        let key = (
+            lang_group(dep.ecosystem),
+            dep.name.replace('-', "_").to_ascii_lowercase(),
+        );
         if declared_keys.insert(key.clone()) {
             unique_declared.push(dep);
         }
@@ -75,7 +78,10 @@ pub fn analyze(
         {
             continue;
         }
-        let key = (lang_group(dep.ecosystem), dep.name.replace('-', "_").to_ascii_lowercase());
+        let key = (
+            lang_group(dep.ecosystem),
+            dep.name.replace('-', "_").to_ascii_lowercase(),
+        );
         let used_files = import_files.get(&key).map(|s| s.len()).unwrap_or(0);
         let used_count = import_counts.get(&key).copied().unwrap_or(0);
 
@@ -93,7 +99,11 @@ pub fn analyze(
                 )
                 .with_impact(45.0),
             );
-        } else if !dep.is_dev && used_files == 1 && used_count == 1 && matches!(dep.ecosystem, Language::TypeScript | Language::JavaScript) {
+        } else if !dep.is_dev
+            && used_files == 1
+            && used_count == 1
+            && matches!(dep.ecosystem, Language::TypeScript | Language::JavaScript)
+        {
             findings.push(
                 Finding::new(
                     "CK_DEP_TRIVIAL_USE",
@@ -117,7 +127,12 @@ pub fn analyze(
                 continue;
             }
             if !declared_keys.contains(&(*group, pkg.clone())) && !is_builtin_node_pkg(pkg) {
-                if *group == 0 && inv.declared.iter().any(|d| d.ecosystem == Language::Rust && d.name.replace('-', "_") == *pkg) {
+                if *group == 0
+                    && inv
+                        .declared
+                        .iter()
+                        .any(|d| d.ecosystem == Language::Rust && d.name.replace('-', "_") == *pkg)
+                {
                     continue;
                 }
                 if let Some(sample) = files.iter().next() {
@@ -230,14 +245,25 @@ fn normalize_pkg_name(raw: &str, lang: Language) -> String {
             if raw.starts_with('@') {
                 let mut parts = raw.splitn(3, '/');
                 match (parts.next(), parts.next()) {
-                    (Some(scope), Some(name)) => format!("{scope}/{name}").replace('-', "_").to_ascii_lowercase(),
+                    (Some(scope), Some(name)) => format!("{scope}/{name}")
+                        .replace('-', "_")
+                        .to_ascii_lowercase(),
                     _ => raw.replace('-', "_").to_ascii_lowercase(),
                 }
             } else {
-                raw.split('/').next().unwrap_or(raw).replace('-', "_").to_ascii_lowercase()
+                raw.split('/')
+                    .next()
+                    .unwrap_or(raw)
+                    .replace('-', "_")
+                    .to_ascii_lowercase()
             }
         }
-        Language::Python => raw.split('.').next().unwrap_or(raw).replace('-', "_").to_ascii_lowercase(),
+        Language::Python => raw
+            .split('.')
+            .next()
+            .unwrap_or(raw)
+            .replace('-', "_")
+            .to_ascii_lowercase(),
         Language::Go => raw.to_ascii_lowercase(),
     }
 }
@@ -246,8 +272,20 @@ fn is_builtin_node_pkg(pkg: &str) -> bool {
     pkg.starts_with("node:")
         || matches!(
             pkg,
-            "fs" | "path" | "os" | "http" | "https" | "crypto" | "url" | "util" | "events"
-                | "stream" | "child_process" | "assert" | "buffer" | "process" | "net"
+            "fs" | "path"
+                | "os"
+                | "http"
+                | "https"
+                | "crypto"
+                | "url"
+                | "util"
+                | "events"
+                | "stream"
+                | "child_process"
+                | "assert"
+                | "buffer"
+                | "process"
+                | "net"
         )
 }
 
@@ -312,6 +350,10 @@ mod tests {
 
         assert!(res.findings.iter().any(|f| f.rule == "CK_DEP_UNUSED"));
         assert!(res.findings.iter().any(|f| f.rule == "CK_DEP_PHANTOM"));
-        assert!(res.findings.iter().any(|f| f.rule == "CK_DEP_SLOPSQUAT_RISK"));
+        assert!(
+            res.findings
+                .iter()
+                .any(|f| f.rule == "CK_DEP_SLOPSQUAT_RISK")
+        );
     }
 }

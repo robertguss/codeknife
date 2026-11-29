@@ -87,8 +87,7 @@ impl GitContext {
                 .into_iter(Vec::<BString>::new())
         {
             for item in iter.flatten() {
-                let rel = String::from_utf8_lossy(item.location().as_ref())
-                    .replace('\\', "/");
+                let rel = String::from_utf8_lossy(item.location().as_ref()).replace('\\', "/");
                 if !rel.is_empty() {
                     paths.insert(rel);
                 }
@@ -99,13 +98,15 @@ impl GitContext {
         let compare_rev = since_ref.map(str::to_string);
 
         if let Some(ref rev) = compare_rev
-            && let (Ok(base_id), Ok(head_tree)) = (self.repo.rev_parse_single(rev.as_str()), self.repo.head_tree())
+            && let (Ok(base_id), Ok(head_tree)) = (
+                self.repo.rev_parse_single(rev.as_str()),
+                self.repo.head_tree(),
+            )
             && let Ok(base_tree) = base_id.object().and_then(|o| o.peel_to_tree())
             && let Ok(mut changes) = base_tree.changes()
         {
             let _ = changes.for_each_to_obtain_tree(&head_tree, |change| {
-                let rel = String::from_utf8_lossy(change.location().as_ref())
-                    .replace('\\', "/");
+                let rel = String::from_utf8_lossy(change.location().as_ref()).replace('\\', "/");
                 if !rel.is_empty() {
                     paths.insert(rel);
                 }

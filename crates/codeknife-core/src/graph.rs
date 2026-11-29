@@ -2,9 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::model::{
-    CodeModel, ItemId, ItemKind, NodeId, RefKind, ThingId, TangleId, WrapperKind,
-};
+use crate::model::{CodeModel, ItemId, ItemKind, NodeId, RefKind, TangleId, ThingId, WrapperKind};
 
 #[derive(Debug, Clone)]
 pub struct Thing {
@@ -66,7 +64,10 @@ impl Graph {
             if u.kind == RefKind::Call
                 && let Some(caller) = u.user_item
             {
-                outbound_calls.entry(caller).or_default().push(u.target_item);
+                outbound_calls
+                    .entry(caller)
+                    .or_default()
+                    .push(u.target_item);
                 inbound_calls.entry(u.target_item).or_default().push(caller);
             }
         }
@@ -176,7 +177,11 @@ fn build_things(model: &CodeModel) -> (Vec<Thing>, Vec<Option<ThingId>>) {
     for item in &model.items {
         if matches!(
             item.kind,
-            ItemKind::Struct | ItemKind::Class | ItemKind::Enum | ItemKind::Trait | ItemKind::Interface
+            ItemKind::Struct
+                | ItemKind::Class
+                | ItemKind::Enum
+                | ItemKind::Trait
+                | ItemKind::Interface
         ) {
             let tid = ThingId(things.len() as u32);
             things.push(Thing {
@@ -209,8 +214,10 @@ fn build_things(model: &CodeModel) -> (Vec<Thing>, Vec<Option<ThingId>>) {
             things[tid.0 as usize].members.push(item.id);
             continue;
         }
-        if matches!(item.kind, ItemKind::Function | ItemKind::Const | ItemKind::Route)
-            && !item.is_test
+        if matches!(
+            item.kind,
+            ItemKind::Function | ItemKind::Const | ItemKind::Route
+        ) && !item.is_test
         {
             let tid = ThingId(things.len() as u32);
             things.push(Thing {
@@ -227,7 +234,10 @@ fn build_things(model: &CodeModel) -> (Vec<Thing>, Vec<Option<ThingId>>) {
     (things, thing_of)
 }
 
-fn unwrap_target(model: &CodeModel, mut target: ItemId) -> (ItemId, Option<ItemId>, Option<RefKind>) {
+fn unwrap_target(
+    model: &CodeModel,
+    mut target: ItemId,
+) -> (ItemId, Option<ItemId>, Option<RefKind>) {
     let mut through = None;
     let mut override_kind = None;
     let mut seen = HashSet::new();
@@ -307,10 +317,7 @@ fn compute_module_cycles(model: &CodeModel) -> Vec<Vec<NodeId>> {
             adj[r.from_module.0 as usize].insert(tm.0 as usize);
         }
     }
-    let adj_vecs: Vec<Vec<usize>> = adj
-        .into_iter()
-        .map(|s| s.into_iter().collect())
-        .collect();
+    let adj_vecs: Vec<Vec<usize>> = adj.into_iter().map(|s| s.into_iter().collect()).collect();
     tarjan_scc(&adj_vecs)
         .into_iter()
         .filter(|scc| scc.len() >= 2)
@@ -388,7 +395,9 @@ pub fn module_edge_counts(model: &CodeModel) -> BTreeMap<(NodeId, NodeId), usize
     let mut counts = BTreeMap::new();
     for edge in &model.imports {
         if edge.from_module != edge.to_module {
-            *counts.entry((edge.from_module, edge.to_module)).or_insert(0) += 1;
+            *counts
+                .entry((edge.from_module, edge.to_module))
+                .or_insert(0) += 1;
         }
     }
     counts

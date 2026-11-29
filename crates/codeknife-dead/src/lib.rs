@@ -37,7 +37,10 @@ pub fn analyze(
     // 1. Dead symbols & Test-only production symbols
     for item in &model.items {
         if item.is_test
-            || !matches!(item.kind, ItemKind::Function | ItemKind::Method | ItemKind::Const)
+            || !matches!(
+                item.kind,
+                ItemKind::Function | ItemKind::Method | ItemKind::Const
+            )
         {
             continue;
         }
@@ -67,15 +70,18 @@ pub fn analyze(
                     .with_impact(50.0),
                 );
             } else if item.visibility != Visibility::Public && !item.trait_impl {
-                let is_private_fn = item.visibility == Visibility::Private
-                    && item.kind == ItemKind::Function;
+                let is_private_fn =
+                    item.visibility == Visibility::Private && item.kind == ItemKind::Function;
                 if is_private_fn {
-                    fix_edits.entry(file.path.clone()).or_default().push(TextEdit {
-                        file: file.path.clone(),
-                        start_byte: item.start_byte,
-                        end_byte: item.end_byte,
-                        replacement: String::new(),
-                    });
+                    fix_edits
+                        .entry(file.path.clone())
+                        .or_default()
+                        .push(TextEdit {
+                            file: file.path.clone(),
+                            start_byte: item.start_byte,
+                            end_byte: item.end_byte,
+                            replacement: String::new(),
+                        });
                 }
                 findings.push(
                     Finding::new(
@@ -303,7 +309,10 @@ fn check_orphan_files(
                     Blade::Dead,
                     Severity::Warning,
                     Span::lines(&file.path, 1, file.total_lines).with_symbol(&file.path),
-                    format!("orphan file `{}` has no inbound imports or reachable symbols", file.path),
+                    format!(
+                        "orphan file `{}` has no inbound imports or reachable symbols",
+                        file.path
+                    ),
                     "Delete this unreferenced file or wire its module into an entrypoint.",
                 )
                 .with_impact(60.0),
@@ -324,7 +333,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "[package]\nname=\"deaddemo\"\nversion=\"0.1.0\"\n").unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname=\"deaddemo\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
         std::fs::write(
             root.join("src/main.rs"),
             r#"
@@ -356,8 +369,21 @@ fn check_helper() {
         let graph = Graph::build(&model);
         let res = analyze(&model, &graph, None, DeadOptions::default()).unwrap();
 
-        assert!(res.findings.iter().any(|f| f.rule == "CK_DEAD_SYMBOL" && f.message.contains("unused_dead_fn")));
-        assert!(res.findings.iter().any(|f| f.rule == "CK_DEAD_TEST_ONLY_PROD" && f.message.contains("test_only_helper")));
-        assert!(res.findings.iter().any(|f| f.rule == "CK_DEAD_ONE_CALLER_WRAPPER" && f.message.contains("thin_wrap")));
+        assert!(
+            res.findings
+                .iter()
+                .any(|f| f.rule == "CK_DEAD_SYMBOL" && f.message.contains("unused_dead_fn"))
+        );
+        assert!(
+            res.findings
+                .iter()
+                .any(|f| f.rule == "CK_DEAD_TEST_ONLY_PROD"
+                    && f.message.contains("test_only_helper"))
+        );
+        assert!(
+            res.findings
+                .iter()
+                .any(|f| f.rule == "CK_DEAD_ONE_CALLER_WRAPPER" && f.message.contains("thin_wrap"))
+        );
     }
 }

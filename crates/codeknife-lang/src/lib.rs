@@ -64,7 +64,11 @@ mod tests {
 
         // TypeScript
         std::fs::create_dir_all(root.join("web/src")).unwrap();
-        std::fs::write(root.join("web/package.json"), r#"{"name":"web","main":"src/index.ts"}"#).unwrap();
+        std::fs::write(
+            root.join("web/package.json"),
+            r#"{"name":"web","main":"src/index.ts"}"#,
+        )
+        .unwrap();
         std::fs::write(
             root.join("web/src/index.ts"),
             "import { helper } from './util';\nexport function run(flag: boolean): number { return flag ? helper(1) : 0; }\n",
@@ -78,7 +82,11 @@ mod tests {
 
         // Python
         std::fs::create_dir_all(root.join("py/app")).unwrap();
-        std::fs::write(root.join("py/pyproject.toml"), "[project]\nname = \"pyapp\"\n").unwrap();
+        std::fs::write(
+            root.join("py/pyproject.toml"),
+            "[project]\nname = \"pyapp\"\n",
+        )
+        .unwrap();
         std::fs::write(root.join("py/app/__init__.py"), "").unwrap();
         std::fs::write(
             root.join("py/app/calc.py"),
@@ -102,16 +110,47 @@ mod tests {
 
         let model = build_code_model(root, &Config::default()).unwrap();
         assert!(model.files.len() >= 6);
-        assert!(model.items.iter().any(|i| i.name == "Boxed" && i.kind == ItemKind::Struct));
-        assert!(model.items.iter().any(|i| i.name == "run" && i.kind == ItemKind::Function));
-        assert!(model.items.iter().any(|i| i.name == "compute" && i.metrics.cyclomatic >= 2));
-        assert!(model.items.iter().any(|i| i.name == "Count" && i.owner_name.as_deref() == Some("Store")));
-        assert!(!model.wrappers.is_empty(), "should detect field accessor wrappers");
+        assert!(
+            model
+                .items
+                .iter()
+                .any(|i| i.name == "Boxed" && i.kind == ItemKind::Struct)
+        );
+        assert!(
+            model
+                .items
+                .iter()
+                .any(|i| i.name == "run" && i.kind == ItemKind::Function)
+        );
+        assert!(
+            model
+                .items
+                .iter()
+                .any(|i| i.name == "compute" && i.metrics.cyclomatic >= 2)
+        );
+        assert!(
+            model
+                .items
+                .iter()
+                .any(|i| i.name == "Count" && i.owner_name.as_deref() == Some("Store"))
+        );
+        assert!(
+            !model.wrappers.is_empty(),
+            "should detect field accessor wrappers"
+        );
         assert!(!model.imports.is_empty(), "should resolve internal imports");
-        assert_eq!(model.tests.len(), 2, "Rust #[test] and Python test_compute()");
+        assert_eq!(
+            model.tests.len(),
+            2,
+            "Rust #[test] and Python test_compute()"
+        );
 
         // Verify mutation sites extracted cleanly for non-test file
-        let py_file = model.files.iter().find(|f| f.path.ends_with("calc.py")).unwrap();
+        let py_file = model
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("calc.py"))
+            .unwrap();
         let tree = parse_source(Language::Python, &py_file.path, &py_file.source).unwrap();
         let sites = adapter_for(Language::Python).mutation_sites(py_file, &tree, &model.items);
         assert!(!sites.is_empty(), "should find mutation sites in calc.py");

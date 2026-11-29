@@ -60,14 +60,22 @@ fn draw_circle(steps: &[PictureStep], rest: Option<&str>, color: bool) -> Vec<St
     for (idx, step) in steps.iter().enumerate() {
         let cheapest = idx == 0;
         let prefix = if cheapest { "┌─▶ " } else { "│   " };
-        let bar = if cheapest { err("┃", color) } else { "│".into() };
+        let bar = if cheapest {
+            err("┃", color)
+        } else {
+            "│".into()
+        };
         lines.push(format!("{prefix}{}", bold(&step.member, color)));
-        lines.push(format!(
-            "│     {bar} {:<site_w$}  {}",
-            step.site, step.uses
-        ));
+        lines.push(format!("│     {bar} {:<site_w$}  {}", step.site, step.uses));
         if idx + 1 < steps.len() {
-            lines.push(format!("│     {}", if cheapest { err("▼", color) } else { "▼".into() }));
+            lines.push(format!(
+                "│     {}",
+                if cheapest {
+                    err("▼", color)
+                } else {
+                    "▼".into()
+                }
+            ));
         }
     }
     lines.push("└─────┘".to_string());
@@ -110,12 +118,7 @@ fn draw_spread(
     lines
 }
 
-fn draw_lists(
-    shown: usize,
-    hidden: usize,
-    lists: &[(String, usize)],
-    color: bool,
-) -> Vec<String> {
+fn draw_lists(shown: usize, hidden: usize, lists: &[(String, usize)], color: bool) -> Vec<String> {
     let mut rows = vec![("shows", shown, true), ("hides", hidden, false)];
     for (name, len) in lists {
         rows.push((name.as_str(), *len, true));
@@ -137,7 +140,11 @@ fn draw_bars(rows: &[(&str, usize, bool)], limit: usize, color: bool) -> Vec<Str
         let filled = ((val as f64 / max_val as f64) * BAR_WIDTH as f64)
             .round()
             .clamp(0.0, BAR_WIDTH as f64) as usize;
-        let bar_ch = if highlight && val > limit { "█" } else { "▓" };
+        let bar_ch = if highlight && val > limit {
+            "█"
+        } else {
+            "▓"
+        };
         let bar_str = bar_ch.repeat(filled.max(usize::from(val > 0)));
         let rendered_bar = if highlight && val > limit {
             err(&bar_str, color)
