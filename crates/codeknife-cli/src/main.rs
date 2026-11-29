@@ -4,13 +4,23 @@ mod cli;
 mod hook;
 mod skill;
 
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
+use codeknife_arch::analyze as analyze_arch;
+use codeknife_clones::analyze as analyze_clones;
+use codeknife_comments::{CommentsOptions, analyze as analyze_comments};
 use codeknife_core::baseline::{BASELINE_FILE, Baseline, run_merge_driver};
-use codeknife_core::config::{ARCH_FILE, CONFIG_FILE, Config};
-use codeknife_core::finding::RunReport;
+use codeknife_core::config::{ARCH_FILE, ArchConfig, CONFIG_FILE, Config};
+use codeknife_core::finding::{Finding, RunReport, Severity};
+use codeknife_core::git::GitContext;
+use codeknife_core::graph::Graph;
+use codeknife_core::model::CodeModel;
+use codeknife_dead::{DeadOptions, analyze as analyze_dead};
 use codeknife_format::{OutputFormat, ResolvedFormat, render};
 use codeknife_lang::build_code_model;
 
@@ -34,7 +44,7 @@ fn run() -> Result<u8> {
         .canonicalize()
         .unwrap_or_else(|_| cli.path.clone());
 
-    match cli.command {
+    match &cli.command {
         Command::Skill => {
             print!("{}", skill::BUNDLED_SKILL);
             Ok(0)
@@ -52,10 +62,180 @@ fn run() -> Result<u8> {
             print!("{}", decision.render());
             Ok(0)
         }
-        Command::Init { force } => cmd_init(&root, force),
-        Command::Baseline(args) => cmd_baseline(&root, cli.strict, args.action),
+        Command::Init { force } => cmd_init(&root, *force),
+        Command::Baseline(args) => cmd_baseline(&root, cli.strict, &args.action),
+        Command::Comments {
+            strip,
+            write,
+            strip_pub_docs,
+        } => {
+            let started = Instant::now();
+            let ctx = load_context(&cli, &root)?;
+            let res = analyze_comments(
+                &ctx.model,
+                &ctx.cfg,
+                ctx.changed.as_ref(),
+                CommentsOptions {
+                    strip: *strip,
+                    write: *write,
+                    strip_pub_docs: *strip_pub_docs,
+                },
+            )?;
+            emit_report(ReportParams {
+                command: "comments",
+                root: &root,
+                model: &ctx.model,
+                format,
+                max_items: cli.max_items,
+                raw_findings: res.findings,
+                notes: res.notes,
+                loosenings: Vec::new(),
+                started,
+            })
+        }
+        Command::Arch { layers } => {
+            let started = Instant::now();
+            let ctx = load_context(&cli, &root)?;
+            let arch_override = match layers {
+                Some(p) => Some(ArchConfig::parse_toml(&std::fs::read_to_string(p)?)?),
+                None => ctx.arch,
+            };
+            let findings = analyze_arch(
+                &ctx.model,
+                &ctx.graph,
+                &ctx.cfg,
+                arch_override.as_ref(),
+                ctx.changed.as_ref(),
+            )?;
+            emit_report(ReportParams {
+                command: "arch",
+                root: &root,
+                model: &ctx.model,
+                format,
+                max_items: cli.max_items,
+                raw_findings: findings,
+                notes: Vec::new(),
+                loosenings: Vec::new(),
+                started,
+            })
+        }
+        Command::Clones { threshold } => {
+            let started = Instant::now();
+            let ctx = load_context(&cli, &root)?;
+            let res = analyze_clones(&ctx.model, &ctx.cfg, ctx.changed.as_ref(), *threshold)?;
+            emit_report(ReportParams {
+                command: "clones",
+                root: &root,
+                model: &ctx.model,
+                format,
+                max_items: cli.max_items,
+                raw_findings: res.findings,
+                notes: Vec::new(),
+                loosenings: Vec::new(),
+                started,
+            })
+        }
+        Command::Dead { fix, write } => {
+            let started = Instant::now();
+            let ctx = load_context(&cli, &root)?;
+            let res = analyze_dead(
+                &ctx.model,
+                &ctx.graph,
+                ctx.changed.as_ref(),
+                DeadOptions {
+                    fix: *fix,
+                    write: *write,
+                },
+            )?;
+            emit_report(ReportParams {
+                command: "dead",
+                root: &root,
+                model: &ctx.model,
+                format,
+                max_items: cli.max_items,
+                raw_findings: res.findings,
+                notes: res.notes,
+                loosenings: Vec::new(),
+                started,
+            })
+        }
         _ => cmd_blade_placeholder(&cli, &root, format),
     }
+}
+
+struct AnalysisContext {
+    cfg: Config,
+    arch: Option<ArchConfig>,
+    model: CodeModel,
+    graph: Graph,
+    changed: Option<BTreeSet<String>>,
+}
+
+fn load_context(cli: &Cli, root: &Path) -> Result<AnalysisContext> {
+    let cfg = Config::load(root, cli.strict)?;
+    let arch = ArchConfig::load(root)?;
+    let model = build_code_model(root, &cfg)?;
+    let graph = Graph::build(&model);
+    let changed = if cli.changed {
+        let mut set = BTreeSet::new();
+        if let Some(git) = GitContext::discover(root)? {
+            for k in git.changed_files(cli.since.as_deref())?.into_keys() {
+                set.insert(k);
+            }
+        }
+        Some(set)
+    } else {
+        None
+    };
+    Ok(AnalysisContext {
+        cfg,
+        arch,
+        model,
+        graph,
+        changed,
+    })
+}
+
+struct ReportParams<'a> {
+    command: &'a str,
+    root: &'a Path,
+    model: &'a CodeModel,
+    format: ResolvedFormat,
+    max_items: Option<usize>,
+    raw_findings: Vec<Finding>,
+    notes: Vec<String>,
+    loosenings: Vec<String>,
+    started: Instant,
+}
+
+fn emit_report(mut p: ReportParams<'_>) -> Result<u8> {
+    let (findings, baselined_count) = match Baseline::load(p.root)? {
+        Some(b) => b.filter_regressions(&p.raw_findings),
+        None => (p.raw_findings, 0),
+    };
+    if baselined_count > 0 {
+        p.notes
+            .push(format!("{baselined_count} finding(s) suppressed by {BASELINE_FILE}"));
+    }
+
+    let has_blocking = findings
+        .iter()
+        .any(|f| matches!(f.severity, Severity::Error | Severity::Warning));
+
+    let mut report = RunReport {
+        command: p.command.into(),
+        root: p.root.display().to_string(),
+        files_scanned: p.model.files.len(),
+        elapsed_ms: p.started.elapsed().as_millis() as u64,
+        passed: !has_blocking,
+        findings,
+        loosenings: p.loosenings,
+        notes: p.notes,
+        ..Default::default()
+    };
+    report.tally();
+    println!("{}", render(&report, p.format, p.max_items));
+    Ok(u8::from(!report.passed))
 }
 
 fn map_format(f: FormatArg) -> OutputFormat {
@@ -68,7 +248,7 @@ fn map_format(f: FormatArg) -> OutputFormat {
     }
 }
 
-fn cmd_init(root: &std::path::Path, force: bool) -> Result<u8> {
+fn cmd_init(root: &Path, force: bool) -> Result<u8> {
     let cfg_path = root.join(CONFIG_FILE);
     if !cfg_path.exists() || force {
         std::fs::write(&cfg_path, Config::starter_toml())
@@ -95,10 +275,10 @@ fn cmd_init(root: &std::path::Path, force: bool) -> Result<u8> {
     Ok(0)
 }
 
-fn cmd_baseline(root: &std::path::Path, strict: bool, action: BaselineAction) -> Result<u8> {
+fn cmd_baseline(root: &Path, strict: bool, action: &BaselineAction) -> Result<u8> {
     match action {
         BaselineAction::MergeDriver { base, ours, theirs } => {
-            let code = run_merge_driver(&base, &ours, &theirs)?;
+            let code = run_merge_driver(base, ours, theirs)?;
             Ok(code as u8)
         }
         BaselineAction::Update => {
@@ -119,7 +299,7 @@ fn cmd_baseline(root: &std::path::Path, strict: bool, action: BaselineAction) ->
     }
 }
 
-fn cmd_blade_placeholder(cli: &Cli, root: &std::path::Path, format: ResolvedFormat) -> Result<u8> {
+fn cmd_blade_placeholder(cli: &Cli, root: &Path, format: ResolvedFormat) -> Result<u8> {
     let cfg = Config::load(root, cli.strict)?;
     let model = build_code_model(root, &cfg)?;
     let report = RunReport {
@@ -127,7 +307,7 @@ fn cmd_blade_placeholder(cli: &Cli, root: &std::path::Path, format: ResolvedForm
         root: root.display().to_string(),
         files_scanned: model.files.len(),
         passed: true,
-        notes: vec!["Phase 1 foundation loaded model cleanly; blade analyzers attach in Phases 2-5.".into()],
+        notes: vec!["Phase 3-5 blade analyzers attach in subsequent phases.".into()],
         ..Default::default()
     };
     println!("{}", render(&report, format, cli.max_items));

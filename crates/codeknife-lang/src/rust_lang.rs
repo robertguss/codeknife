@@ -648,6 +648,8 @@ fn collect_rust_refs_and_fields(
                     in_test,
                 });
             }
+        } else if kind == "macro_invocation" {
+            collect_macro_calls(n, src, item_idx, in_test, refs);
         } else if kind == "field_expression"
             && let (Some(val), Some(fld)) = (n.child_by_field_name("value"), n.child_by_field_name("field"))
             && let (Ok(v_txt), Ok(f_txt)) = (val.utf8_text(src), fld.utf8_text(src))
@@ -670,6 +672,47 @@ fn collect_rust_refs_and_fields(
         let mut cursor = n.walk();
         for c in n.children(&mut cursor) {
             stack.push(c);
+        }
+    }
+}
+
+fn collect_macro_calls(
+    macro_node: Node<'_>,
+    src: &[u8],
+    item_idx: usize,
+    in_test: bool,
+    refs: &mut Vec<ExtractedRef>,
+) {
+    let line = macro_node.start_position().row + 1;
+    let Ok(txt) = macro_node.utf8_text(src) else {
+        return;
+    };
+    // Scan macro body for `ident(` or `path::ident(` call-like tokens inside macros such as `assert_eq!`.
+    let bytes = txt.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'(' && idx > 0 {
+            let mut s = idx;
+            while s > 0
+                && (bytes[s - 1].is_ascii_alphanumeric()
+                    || bytes[s - 1] == b'_'
+                    || bytes[s - 1] == b':')
+            {
+                s -= 1;
+            }
+            if s < idx {
+                let raw = &txt[s..idx];
+                let (qual, name) = split_rust_call(raw);
+                if !name.is_empty() && !matches!(name.as_str(), "if" | "for" | "while" | "match") {
+                    refs.push(ExtractedRef {
+                        from_item_idx: Some(item_idx),
+                        target_name: name,
+                        qualifier: qual,
+                        kind: RefKind::Call,
+                        line,
+                        in_test,
+                    });
+                }
+            }
         }
     }
 }

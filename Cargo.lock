@@ -274,6 +274,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "codeknife-core",
+ "codeknife-lang",
  "globset",
  "rayon",
  "serde",
@@ -344,6 +345,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "codeknife-core",
+ "codeknife-lang",
  "rayon",
  "serde",
  "tempfile",
@@ -389,6 +391,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "codeknife-core",
+ "codeknife-lang",
  "rayon",
  "tempfile",
  "tree-sitter",

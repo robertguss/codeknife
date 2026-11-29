@@ -72,7 +72,9 @@ impl LanguageAdapter for GoAdapter {
             .unwrap_or(&module_qual)
             .to_string();
         let is_test_file = ctx.rel_path.ends_with("_test.go");
-        let is_entry_file = ctx.rel_path.ends_with("main.go") || within.is_empty();
+        let go_pkg_decl = parse_go_package_decl(ctx.source);
+        let is_lib_pkg = !is_test_file && go_pkg_decl.as_deref() != Some("main");
+        let is_entry_file = ctx.rel_path.ends_with("main.go") || within.is_empty() || is_lib_pkg;
 
         let bytes = ctx.source.as_bytes();
         let mut items = Vec::new();
@@ -337,6 +339,17 @@ impl<'a> GoExtractor<'a> {
             wrapper_target,
         });
     }
+}
+
+fn parse_go_package_decl(src: &str) -> Option<String> {
+    for line in src.lines().take(30) {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("package ") {
+            let pkg = rest.split_whitespace().next()?;
+            return Some(pkg.to_string());
+        }
+    }
+    None
 }
 
 fn parse_go_mod_name(raw: &str) -> Option<String> {

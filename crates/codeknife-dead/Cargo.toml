@@ -9,6 +9,7 @@ description = "CodeKnife component: codeknife-dead"
 [dependencies]
 anyhow.workspace = true
 codeknife-core.workspace = true
+codeknife-lang.workspace = true
 rayon.workspace = true
 tree-sitter.workspace = true
 

@@ -134,9 +134,67 @@ fn walk_complexity(node: Node<'_>, src: &[u8], depth: usize, stats: &mut Complex
 /// Normalizes an AST subtree into canonical structural tokens (replacing local names/literals with `$ID`/`$LIT`).
 #[must_use]
 pub fn normalize_ast_tokens(node: Node<'_>, src: &[u8], bound_vars: &HashSet<String>) -> Vec<String> {
+    let mut all_bound = bound_vars.clone();
+    collect_local_binders(node, src, &mut all_bound);
     let mut tokens = Vec::new();
-    collect_norm_tokens(node, src, bound_vars, &mut tokens);
+    collect_norm_tokens(node, src, &all_bound, &mut tokens);
     tokens
+}
+
+fn collect_local_binders(node: Node<'_>, src: &[u8], bound: &mut HashSet<String>) {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        let kind = n.kind();
+        match kind {
+            "let_declaration" | "for_expression" => {
+                if let Some(pat) = n.child_by_field_name("pattern") {
+                    collect_idents_into(pat, src, bound);
+                }
+            }
+            "variable_declarator" => {
+                if let Some(name_n) = n.child_by_field_name("name") {
+                    collect_idents_into(name_n, src, bound);
+                }
+            }
+            "for_in_statement" | "for_statement" => {
+                if let Some(left) = n.child_by_field_name("left") {
+                    collect_idents_into(left, src, bound);
+                }
+            }
+            "assignment" => {
+                if let Some(left) = n.child_by_field_name("left")
+                    && left.kind() == "identifier"
+                {
+                    collect_idents_into(left, src, bound);
+                }
+            }
+            "short_var_declaration" => {
+                if let Some(left) = n.child_by_field_name("left") {
+                    collect_idents_into(left, src, bound);
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = n.walk();
+        for c in n.children(&mut cursor) {
+            stack.push(c);
+        }
+    }
+}
+
+fn collect_idents_into(node: Node<'_>, src: &[u8], bound: &mut HashSet<String>) {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "identifier"
+            && let Ok(txt) = n.utf8_text(src)
+        {
+            bound.insert(txt.to_string());
+        }
+        let mut cursor = n.walk();
+        for c in n.children(&mut cursor) {
+            stack.push(c);
+        }
+    }
 }
 
 fn collect_norm_tokens(
