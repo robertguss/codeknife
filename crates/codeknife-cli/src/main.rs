@@ -25,8 +25,10 @@ use codeknife_deps::{DepsOptions, analyze as analyze_deps};
 use codeknife_docs::{DocsOptions, analyze as analyze_docs};
 use codeknife_format::{OutputFormat, ResolvedFormat, render};
 use codeknife_lang::build_code_model;
+use codeknife_mutate::{MutateOptions, analyze as analyze_mutate};
 use codeknife_sec::analyze as analyze_sec;
 use codeknife_slop::analyze as analyze_slop;
+use codeknife_tests::{TestsOptions, analyze as analyze_tests};
 
 use crate::cli::{BaselineAction, Cli, Command, FormatArg, HookTarget};
 
@@ -236,6 +238,65 @@ fn run() -> Result<u8> {
                 max_items: cli.max_items,
                 raw_findings: findings,
                 notes: Vec::new(),
+                loosenings: Vec::new(),
+                started,
+            })
+        }
+        Command::Tests { coverage } => {
+            let started = Instant::now();
+            let ctx = load_context(&cli, &root)?;
+            let res = analyze_tests(
+                &ctx.model,
+                &ctx.cfg,
+                ctx.changed.as_ref(),
+                &TestsOptions {
+                    coverage_path: coverage.clone(),
+                },
+            )?;
+            emit_report(ReportParams {
+                command: "tests",
+                root: &root,
+                model: &ctx.model,
+                format,
+                max_items: cli.max_items,
+                raw_findings: res.findings,
+                notes: res.notes,
+                loosenings: Vec::new(),
+                started,
+            })
+        }
+        Command::Mutate {
+            scan,
+            top,
+            test_command,
+            coverage,
+            jobs,
+            mutate_all,
+        } => {
+            let started = Instant::now();
+            let ctx = load_context(&cli, &root)?;
+            let res = analyze_mutate(
+                &ctx.model,
+                &ctx.cfg,
+                ctx.changed.as_ref(),
+                &MutateOptions {
+                    scan_only: *scan,
+                    top_crap: *top,
+                    test_command: test_command.clone(),
+                    coverage_path: coverage.clone(),
+                    jobs: *jobs,
+                    mutate_all: *mutate_all,
+                    no_cache: cli.no_cache,
+                },
+            )?;
+            emit_report(ReportParams {
+                command: "mutate",
+                root: &root,
+                model: &ctx.model,
+                format,
+                max_items: cli.max_items,
+                raw_findings: res.findings,
+                notes: res.notes,
                 loosenings: Vec::new(),
                 started,
             })
