@@ -9,15 +9,19 @@ detect_target() {
   os="$(uname -s)"
   arch="$(uname -m)"
   case "$os:$arch" in
-    Darwin:arm64 | Darwin:aarch64) echo "aarch64-apple-darwin" ;;
-    Darwin:x86_64) echo "x86_64-apple-darwin" ;;
-    Linux:x86_64) echo "x86_64-unknown-linux-gnu" ;;
-    Linux:aarch64 | Linux:arm64) echo "aarch64-unknown-linux-gnu" ;;
+    Darwin:arm64 | Darwin:aarch64) echo "aarch64-macos" ;;
+    Linux:x86_64) echo "x86_64-linux" ;;
     *)
-      echo "unsupported platform: $os/$arch" >&2
+      echo "unsupported prebuilt platform: $os/$arch" >&2
       return 1
       ;;
   esac
+}
+
+latest_tag() {
+  curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    | head -n 1
 }
 
 install_from_cargo() {
@@ -32,17 +36,21 @@ install_from_cargo() {
 
 main() {
   mkdir -p "$INSTALL_DIR"
-  local target
-  if target="$(detect_target)"; then
-    local url="https://github.com/${REPO}/releases/latest/download/codeknife-${target}.tar.gz"
-    local tmp
-    tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
-    if command -v curl >/dev/null 2>&1 && curl -fsSL "$url" -o "$tmp/codeknife.tar.gz" 2>/dev/null; then
-      tar -xzf "$tmp/codeknife.tar.gz" -C "$tmp"
-      install -m 0755 "$tmp/codeknife" "$INSTALL_DIR/codeknife"
-      echo "Installed codeknife to $INSTALL_DIR/codeknife"
-      return 0
+  local target tag
+  if target="$(detect_target)" && command -v curl >/dev/null 2>&1; then
+    tag="$(latest_tag || true)"
+    if [ -n "$tag" ]; then
+      local pkg="codeknife-${tag}-${target}"
+      local url="https://github.com/${REPO}/releases/download/${tag}/${pkg}.tar.gz"
+      local tmp
+      tmp="$(mktemp -d)"
+      trap 'rm -rf "$tmp"' EXIT
+      if curl -fsSL "$url" -o "$tmp/codeknife.tar.gz" 2>/dev/null; then
+        tar -xzf "$tmp/codeknife.tar.gz" -C "$tmp"
+        install -m 0755 "$tmp/${pkg}/codeknife" "$INSTALL_DIR/codeknife"
+        echo "Installed codeknife (${tag}) to $INSTALL_DIR/codeknife"
+        return 0
+      fi
     fi
   fi
   install_from_cargo

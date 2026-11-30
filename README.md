@@ -72,6 +72,18 @@ CodeKnife runs deterministically without LLM calls in the hot loop, repairs safe
 
 ## Installation
 
+### Homebrew
+
+```bash
+brew install robertguss/tap/codeknife
+```
+
+Or install bleeding-edge from `main`:
+
+```bash
+brew install --HEAD robertguss/tap/codeknife
+```
+
 ### Quick Install Script
 
 ```bash
