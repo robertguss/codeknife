@@ -169,6 +169,9 @@ pub enum Command {
         /// Ignore mutation cache and re-run all selected mutants.
         #[arg(long)]
         mutate_all: bool,
+        /// Disable compile-once mutant schemata and use isolated workers for every mutant.
+        #[arg(long)]
+        no_schemata: bool,
     },
 
     /// Blade 9: Pure-Rust git forensics (Complexity x Churn hotspots, temporal coupling, thrash).

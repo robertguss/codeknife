@@ -71,6 +71,7 @@ impl MutCollector<'_> {
             line,
             start_byte: site.start_byte,
             end_byte: site.end_byte,
+            expr_span: site.expr_span,
             original: site.original,
             replacement: site.replacement,
             op: site.op,
@@ -100,6 +101,7 @@ impl MutCollector<'_> {
             SiteEdit {
                 start_byte: op_node.start_byte(),
                 end_byte: op_node.end_byte(),
+                expr_span: Some((node.start_byte(), node.end_byte())),
                 original: op_txt.to_string(),
                 replacement: repl.to_string(),
                 op,
@@ -121,6 +123,7 @@ impl MutCollector<'_> {
             SiteEdit {
                 start_byte: node.start_byte(),
                 end_byte: node.end_byte(),
+                expr_span: Some((node.start_byte(), node.end_byte())),
                 original: lit.to_string(),
                 replacement: repl.to_string(),
                 op: MutationOp::BoolFlip,
@@ -143,6 +146,7 @@ impl MutCollector<'_> {
                 SiteEdit {
                     start_byte: node.start_byte(),
                     end_byte: node.end_byte(),
+                    expr_span: None,
                     original: raw.to_string(),
                     replacement: repl,
                     op: MutationOp::ReturnDefault,
@@ -173,6 +177,7 @@ impl MutCollector<'_> {
             SiteEdit {
                 start_byte: node.start_byte(),
                 end_byte: node.end_byte(),
+                expr_span: None,
                 original: raw.to_string(),
                 replacement,
                 op: MutationOp::DeleteGuard,
@@ -185,6 +190,7 @@ impl MutCollector<'_> {
 struct SiteEdit {
     start_byte: usize,
     end_byte: usize,
+    expr_span: Option<(usize, usize)>,
     original: String,
     replacement: String,
     op: MutationOp,

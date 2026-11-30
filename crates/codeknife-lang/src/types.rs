@@ -191,6 +191,8 @@ pub struct MutationSite {
     pub line: usize,
     pub start_byte: usize,
     pub end_byte: usize,
+    #[serde(default)]
+    pub expr_span: Option<(usize, usize)>,
     pub original: String,
     pub replacement: String,
     pub op: MutationOp,

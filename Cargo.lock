@@ -505,6 +505,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tree-sitter",
 ]
 
 [[package]]
@@ -547,6 +548,7 @@ name = "codeknife-mutate"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "codeknife-blast",
  "codeknife-core",
  "codeknife-lang",
  "rayon",

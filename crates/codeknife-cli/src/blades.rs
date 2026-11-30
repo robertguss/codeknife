@@ -135,6 +135,7 @@ fn dispatch_runtime_a(env: &CliEnv<'_>, ctx: &AnalysisContext, started: Instant)
             coverage,
             jobs,
             mutate_all,
+            no_schemata,
         } => {
             let resolved_cmd = resolve_mutate_test_cmd(ctx, test_command);
             let opts = MutateOptions {
@@ -145,6 +146,7 @@ fn dispatch_runtime_a(env: &CliEnv<'_>, ctx: &AnalysisContext, started: Instant)
                 jobs: *jobs,
                 mutate_all: *mutate_all,
                 no_cache: env.cli.no_cache,
+                disable_schemata: *no_schemata,
             };
             let r = analyze_mutate(&ctx.model, &ctx.cfg, ctx.changed.as_ref(), &opts)?;
             blade_report("mutate", ctx, env, (r.findings, r.notes, started))

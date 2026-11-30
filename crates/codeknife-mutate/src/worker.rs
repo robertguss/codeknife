@@ -1,12 +1,10 @@
 //! CoW-isolated worker overlays (`cp -cR` on macOS APFS / `cp --reflink=auto` on Linux) and timeout runner.
 
-use std::collections::BTreeMap;
-use std::io::Read;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use codeknife_core::model::{CodeModel, Language};
@@ -14,6 +12,10 @@ use codeknife_lang::{MutationSite, adapter_for};
 use rayon::prelude::*;
 
 use crate::cache::MutantOutcome;
+use crate::runner::{ExecEnv, run_test_with_env};
+
+pub(crate) use crate::runner::CommandStatus;
+pub use crate::runner::run_test_with_timeout;
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -124,173 +126,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandStatus {
-    Passed,
-    Failed,
-    CompileError,
-    TimedOut,
-}
-
-/// Runs a test command directly inside `workdir` with an explicit wall-clock timeout.
-pub fn run_test_with_timeout(
-    workdir: &Path,
-    cmd_str: &str,
-    timeout: Duration,
-) -> Result<(CommandStatus, Duration)> {
-    run_test_with_env(workdir, cmd_str, timeout, None)
-}
-
-fn run_test_with_env(
-    workdir: &Path,
-    cmd_str: &str,
-    timeout: Duration,
-    cargo_target: Option<&Path>,
-) -> Result<(CommandStatus, Duration)> {
-    let parts = split_shell_words(cmd_str);
-    let parsed = parse_command_parts(&parts)?;
-    let started = Instant::now();
-    let mut cmd = Command::new(parsed.program);
-    cmd.args(parsed.args)
-        .envs(parsed.env_vars)
-        .current_dir(workdir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if parsed.program == "cargo"
-        && let Some(target_dir) = cargo_target
-    {
-        cmd.env("CARGO_TARGET_DIR", target_dir);
-    }
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawning test command `{cmd_str}`"))?;
-    let out_h = spawn_reader(child.stdout.take());
-    let err_h = spawn_reader(child.stderr.take());
-    wait_child_with_timeout(child, (out_h, err_h), started, timeout)
-}
-
-fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>) -> JoinHandle<String> {
-    std::thread::spawn(move || {
-        let Some(r) = pipe else {
-            return String::new();
-        };
-        let mut buf = Vec::new();
-        let _ = r.take(65_536).read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    })
-}
-
-struct ParsedCommand<'a> {
-    env_vars: Vec<(&'a str, &'a str)>,
-    program: &'a str,
-    args: &'a [String],
-}
-
-fn parse_command_parts(parts: &[String]) -> Result<ParsedCommand<'_>> {
-    let mut env_vars = Vec::new();
-    let mut idx = 0usize;
-    while idx < parts.len() {
-        if let Some((k, v)) = parts[idx].split_once('=')
-            && !k.is_empty()
-            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            env_vars.push((k, v));
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-    let Some(program) = parts.get(idx) else {
-        anyhow::bail!("empty test command");
-    };
-    Ok(ParsedCommand {
-        env_vars,
-        program: program.as_str(),
-        args: &parts[idx + 1..],
-    })
-}
-
-fn wait_child_with_timeout(
-    mut child: std::process::Child,
-    (out_h, err_h): (JoinHandle<String>, JoinHandle<String>),
-    started: Instant,
-    timeout: Duration,
-) -> Result<(CommandStatus, Duration)> {
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let elapsed = started.elapsed();
-            let stdout = out_h.join().unwrap_or_default();
-            let stderr = err_h.join().unwrap_or_default();
-            let outcome = classify_exit_status(status.success(), &stdout, &stderr);
-            return Ok((outcome, elapsed));
-        }
-        if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_h.join();
-            let _ = err_h.join();
-            return Ok((CommandStatus::TimedOut, started.elapsed()));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn classify_exit_status(success: bool, stdout: &str, stderr: &str) -> CommandStatus {
-    if success {
-        return CommandStatus::Passed;
-    }
-    if is_compile_or_syntax_error(stdout) || is_compile_or_syntax_error(stderr) {
-        CommandStatus::CompileError
-    } else {
-        CommandStatus::Failed
-    }
-}
-
-pub(crate) fn is_compile_or_syntax_error(output: &str) -> bool {
-    const NEEDLES: &[&str] = &[
-        "error[E",
-        "could not compile",
-        "error TS",
-        "SyntaxError",
-        "IndentationError",
-        "[build failed]",
-        "cannot use ",
-        "undefined: ",
-    ];
-    NEEDLES.iter().any(|n| output.contains(n))
-}
-
-fn split_shell_words(input: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut in_token = false;
-
-    for ch in input.chars() {
-        match (quote, ch) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => cur.push(c),
-            (None, '\'' | '"') => {
-                quote = Some(ch);
-                in_token = true;
-            }
-            (None, c) if c.is_whitespace() => {
-                if in_token {
-                    tokens.push(std::mem::take(&mut cur));
-                    in_token = false;
-                }
-            }
-            (None, c) => {
-                cur.push(c);
-                in_token = true;
-            }
-        }
-    }
-    if in_token {
-        tokens.push(cur);
-    }
-    tokens
-}
+static NEXT_WORKER_ID: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) struct ParallelMutateSpec<'a> {
     pub root: &'a Path,
@@ -298,6 +134,7 @@ pub(crate) struct ParallelMutateSpec<'a> {
     pub timeout: Duration,
     pub max_jobs: usize,
     pub no_cache: bool,
+    pub site_cmds: &'a HashMap<String, String>,
 }
 
 pub(crate) fn run_mutants_parallel(
@@ -306,13 +143,16 @@ pub(crate) fn run_mutants_parallel(
 ) -> Result<Vec<(String, MutationSite, String, MutantOutcome)>> {
     let jobs = spec.max_jobs.max(1).min(to_run.len().max(1));
     let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build()?;
-    let next_wid = AtomicUsize::new(0);
     Ok(pool.install(|| {
         to_run
             .into_par_iter()
             .map(|(key, site, sha)| {
-                let wid = next_wid.fetch_add(1, Ordering::Relaxed);
-                let outcome = execute_single_mutant(spec, &site, (wid, jobs));
+                let wid = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
+                let cmd = spec
+                    .site_cmds
+                    .get(&key)
+                    .map_or(spec.test_cmd, String::as_str);
+                let outcome = execute_single_mutant(spec, &site, (wid, jobs), cmd);
                 (key, site, sha, outcome)
             })
             .collect()
@@ -362,6 +202,7 @@ fn execute_single_mutant(
     spec: &ParallelMutateSpec<'_>,
     site: &MutationSite,
     (wid, jobs): (usize, usize),
+    test_cmd: &str,
 ) -> MutantOutcome {
     let Ok(ws) = WorkerWorkspace::create(spec.root, wid, spec.no_cache) else {
         return MutantOutcome::Survived;
@@ -378,7 +219,15 @@ fn execute_single_mutant(
         return MutantOutcome::Survived;
     }
     let cargo_target = resolve_cargo_target(spec, wid, jobs);
-    match run_test_with_env(&ws.dir, spec.test_cmd, spec.timeout, Some(&cargo_target)) {
+    match run_test_with_env(
+        &ws.dir,
+        test_cmd,
+        spec.timeout,
+        ExecEnv {
+            cargo_target: Some(&cargo_target),
+            extra_env: None,
+        },
+    ) {
         Ok((CommandStatus::Passed, _)) => MutantOutcome::Survived,
         Ok((CommandStatus::Failed, _)) => MutantOutcome::Killed,
         Ok((CommandStatus::TimedOut, _)) => MutantOutcome::Timeout,

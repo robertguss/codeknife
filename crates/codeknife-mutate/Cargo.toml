@@ -8,6 +8,7 @@ description = "CodeKnife component: codeknife-mutate"
 
 [dependencies]
 anyhow.workspace = true
+codeknife-blast.workspace = true
 codeknife-core.workspace = true
 codeknife-lang.workspace = true
 rayon.workspace = true

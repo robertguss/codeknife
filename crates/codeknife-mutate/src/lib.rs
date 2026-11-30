@@ -1,6 +1,9 @@
 //! Blade 8: Surgical diff-scoped, coverage-gated, CoW-parallel mutation testing.
 
 pub mod cache;
+mod runner;
+mod schemata;
+mod test_scope;
 pub mod worker;
 
 use std::collections::{BTreeSet, HashMap};
@@ -10,6 +13,7 @@ use anyhow::Result;
 use codeknife_core::config::Config;
 use codeknife_core::coverage::CoverageReport;
 use codeknife_core::finding::{Blade, Finding, Severity, Span};
+use codeknife_core::graph::Graph;
 use codeknife_core::model::{CodeModel, ItemKind};
 use codeknife_lang::{MutationSite, adapter_for, parse_source};
 
@@ -28,6 +32,7 @@ pub struct MutateOptions {
     pub jobs: Option<usize>,
     pub mutate_all: bool,
     pub no_cache: bool,
+    pub disable_schemata: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -40,8 +45,16 @@ pub struct MutateResult {
     pub unviable: usize,
     pub cached_killed: usize,
     pub skipped_uncovered: usize,
+    pub schemata_compiled: usize,
+    pub blast_filtered: usize,
     pub notes: Vec<String>,
 }
+
+type CampaignExecution = (
+    Vec<(String, MutationSite, String, MutantOutcome)>,
+    usize,
+    usize,
+);
 
 struct MutateRunner<'a> {
     model: &'a CodeModel,
@@ -157,16 +170,10 @@ impl MutateRunner<'_> {
         let (test_cmd, timeout) = self.resolve_campaign_env()?;
         let mut cache = load_cache(self.model, self.opts.no_cache)?;
         let (to_run, cached_killed) = split_cached_sites(all_sites, &cache, self.opts.mutate_all);
-        let spec = ParallelMutateSpec {
-            root: &self.model.root,
-            test_cmd: &test_cmd,
-            timeout,
-            max_jobs: self.opts.jobs.unwrap_or(self.cfg.mutate.max_jobs),
-            no_cache: self.opts.no_cache,
-        };
-        let results = run_mutants_parallel(&spec, to_run)?;
+        let exec = self.execute_sites(to_run, (&test_cmd, timeout))?;
+        let (results, schemata_compiled, blast_filtered) = exec;
         let base_dir = worker_base_dir(&self.model.root, self.opts.no_cache);
-        let _ = std::fs::remove_dir_all(base_dir);
+        let _ = std::fs::remove_dir(base_dir);
         let mut res = summarize_results(
             results,
             &mut cache,
@@ -175,8 +182,40 @@ impl MutateRunner<'_> {
         if !self.opts.no_cache {
             cache.save(&self.model.root)?;
         }
+        res.schemata_compiled = schemata_compiled;
+        res.blast_filtered = blast_filtered;
         res.notes = vec![format_score_note(&res)];
         Ok(res)
+    }
+
+    fn execute_sites(
+        &self,
+        to_run: Vec<(String, MutationSite, String)>,
+        (test_cmd, timeout): (&str, std::time::Duration),
+    ) -> Result<CampaignExecution> {
+        let graph = Graph::build(self.model);
+        let site_cmds = test_scope::plan_mutant_commands(self.model, &graph, test_cmd, &to_run);
+        let blast_filtered = to_run
+            .iter()
+            .filter(|(key, _, _)| site_cmds.get(key).is_some_and(|cmd| cmd != test_cmd))
+            .count();
+        let spec = ParallelMutateSpec {
+            root: &self.model.root,
+            test_cmd,
+            timeout,
+            max_jobs: self.opts.jobs.unwrap_or(self.cfg.mutate.max_jobs),
+            no_cache: self.opts.no_cache,
+            site_cmds: &site_cmds,
+        };
+        let (schema_results, remaining, schemata_compiled) = if self.opts.disable_schemata {
+            (Vec::new(), to_run, 0)
+        } else {
+            let executed = schemata::run_schemata(self.model, &spec, to_run, &site_cmds)?;
+            (executed.results, executed.fallback, executed.compiled)
+        };
+        let mut results = run_mutants_parallel(&spec, remaining)?;
+        results.extend(schema_results);
+        Ok((results, schemata_compiled, blast_filtered))
     }
 
     fn resolve_campaign_env(&self) -> Result<(String, std::time::Duration)> {
@@ -300,6 +339,8 @@ fn summarize_results(
         unviable,
         cached_killed,
         skipped_uncovered,
+        schemata_compiled: 0,
+        blast_filtered: 0,
         notes: Vec::new(),
     }
 }
@@ -332,9 +373,16 @@ fn format_score_note(res: &MutateResult) -> String {
     } else {
         (total_killed as f64 / denom as f64) * 100.0
     };
-    format!(
+    let base = format!(
         "mutation score: {pct:.1}% ({} killed, {} cached, {} survived, {} unviable, {} uncovered skipped)",
         res.killed, res.cached_killed, res.survived, res.unviable, res.skipped_uncovered
+    );
+    if res.schemata_compiled == 0 && res.blast_filtered == 0 {
+        return base;
+    }
+    format!(
+        "{base}; schemata: {} mutant(s) compiled once; blast-filtered tests: {}/{}",
+        res.schemata_compiled, res.blast_filtered, res.executed
     )
 }
 
@@ -457,11 +505,170 @@ mod tests {
             "JS sites must never emit TypeScript `as any`: {:?}",
             sites
         );
-        assert!(crate::worker::is_compile_or_syntax_error(
+        assert!(crate::runner::is_compile_or_syntax_error(
             "error[E0308]: mismatched types"
         ));
-        assert!(!crate::worker::is_compile_or_syntax_error(
+        assert!(!crate::runner::is_compile_or_syntax_error(
             "FAILED. 1 assertion failed"
         ));
+    }
+
+    #[test]
+    fn blast_filtering_narrows_to_covering_tests_and_falls_back_when_uncovered() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname=\"blastmut\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn alpha(x: i32) -> bool { x > 10 }\npub fn beta(x: i32) -> bool { x < 3 }\n#[cfg(test)]\nmod tests {\n    use super::{alpha, beta};\n    #[test]\n    fn test_alpha() { assert!(alpha(11)); }\n    #[test]\n    fn test_beta() { assert!(beta(2)); }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/uncovered.rs"),
+            "pub fn uncovered(x: i32) -> bool { x > 0 }\n",
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let model = build_code_model(dir.path(), &cfg).unwrap();
+        let graph = Graph::build(&model);
+        let mut tuples = Vec::new();
+        for file in &model.files {
+            let Some(tree) = parse_source(file.language, &file.path, &file.source) else {
+                continue;
+            };
+            for site in adapter_for(file.language).mutation_sites(file, &tree, &model.items) {
+                let key = MutateCache::site_key(&site);
+                tuples.push((key, site, "sha".to_string()));
+            }
+        }
+        let cmds = crate::test_scope::plan_mutant_commands(
+            &model,
+            &graph,
+            "cargo test --offline",
+            &tuples,
+        );
+        let alpha = tuples
+            .iter()
+            .find(|(_, s, _)| s.fn_symbol.contains("alpha"))
+            .unwrap();
+        let uncovered = tuples
+            .iter()
+            .find(|(_, s, _)| s.fn_symbol.contains("uncovered"))
+            .unwrap();
+        let alpha_cmd = &cmds[&alpha.0];
+        assert!(alpha_cmd.contains("test_alpha"), "{alpha_cmd}");
+        assert!(!alpha_cmd.contains("test_beta"), "{alpha_cmd}");
+        assert_eq!(cmds[&uncovered.0], "cargo test --offline");
+    }
+
+    #[test]
+    fn rust_schemata_compiles_wave_once_and_uses_blast_filtered_commands() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname=\"schemademo\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn is_adult(age: i32) -> bool { age >= 18 }\npub fn big(x: i32) -> bool { x > 10 }\n#[cfg(test)]\nmod tests {\n    use super::{big, is_adult};\n    #[test]\n    fn checks_age() { assert!(is_adult(25)); assert!(!is_adult(10)); }\n    #[test]\n    fn checks_big() { assert!(!big(10)); assert!(big(11)); }\n}\n",
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let model = build_code_model(dir.path(), &cfg).unwrap();
+        let res = analyze(
+            &model,
+            &cfg,
+            None,
+            &MutateOptions {
+                test_command: Some("cargo test --offline".into()),
+                jobs: Some(1),
+                no_cache: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(res.schemata_compiled >= 2, "{res:?}");
+        assert!(res.blast_filtered >= 1, "{res:?}");
+        assert!(res.killed >= 1, "{res:?}");
+        assert!(res.survived >= 1, "{res:?}");
+        assert!(!dir.path().join(".codeknife").exists());
+    }
+
+    #[test]
+    fn python_schemata_and_disable_flag_have_equivalent_outcomes() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("math_mod.py"),
+            "def is_adult(age: int) -> bool:\n    return age >= 18\n\ndef extra_branch(x: int) -> bool:\n    return x > 10\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("test_math_mod.py"),
+            "import unittest\nfrom math_mod import is_adult, extra_branch\nclass T(unittest.TestCase):\n    def test_adult(self):\n        self.assertTrue(is_adult(20))\n        self.assertFalse(is_adult(17))\n    def test_extra(self):\n        self.assertFalse(extra_branch(10))\n        self.assertTrue(extra_branch(11))\n",
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let model = build_code_model(dir.path(), &cfg).unwrap();
+        let base = MutateOptions {
+            test_command: Some("python3 -m unittest -q".into()),
+            jobs: Some(1),
+            no_cache: true,
+            mutate_all: true,
+            ..Default::default()
+        };
+        let schemata = analyze(&model, &cfg, None, &base).unwrap();
+        let isolated = analyze(
+            &model,
+            &cfg,
+            None,
+            &MutateOptions {
+                disable_schemata: true,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        assert!(schemata.schemata_compiled >= 2, "{schemata:?}");
+        assert_eq!(isolated.schemata_compiled, 0);
+        assert_eq!(schemata.killed, isolated.killed);
+        assert_eq!(schemata.survived, isolated.survived);
+    }
+
+    #[test]
+    fn const_context_schema_compile_error_falls_back_to_isolated_workers() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname=\"constmut\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub const fn adult(age: i32) -> bool { age >= 18 }\npub const fn big(x: i32) -> bool { x > 10 }\n#[cfg(test)]\nmod tests {\n    use super::{adult, big};\n    #[test]\n    fn checks() { assert!(adult(20)); assert!(big(11)); }\n}\n",
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let model = build_code_model(dir.path(), &cfg).unwrap();
+        let res = analyze(
+            &model,
+            &cfg,
+            None,
+            &MutateOptions {
+                test_command: Some("cargo test --offline".into()),
+                jobs: Some(1),
+                no_cache: true,
+                mutate_all: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.schemata_compiled, 0, "{res:?}");
+        assert!(res.executed >= 2, "{res:?}");
     }
 }
