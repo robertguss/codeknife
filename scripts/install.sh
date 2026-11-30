@@ -42,12 +42,11 @@ main() {
     if [ -n "$tag" ]; then
       local pkg="codeknife-${tag}-${target}"
       local url="https://github.com/${REPO}/releases/download/${tag}/${pkg}.tar.gz"
-      local tmp
-      tmp="$(mktemp -d)"
-      trap 'rm -rf "$tmp"' EXIT
-      if curl -fsSL "$url" -o "$tmp/codeknife.tar.gz" 2>/dev/null; then
-        tar -xzf "$tmp/codeknife.tar.gz" -C "$tmp"
-        install -m 0755 "$tmp/${pkg}/codeknife" "$INSTALL_DIR/codeknife"
+      TMP_DIR="$(mktemp -d)"
+      trap 'rm -rf "${TMP_DIR:-}"' EXIT
+      if curl -fsSL "$url" -o "$TMP_DIR/codeknife.tar.gz" 2>/dev/null; then
+        tar -xzf "$TMP_DIR/codeknife.tar.gz" -C "$TMP_DIR"
+        install -m 0755 "$TMP_DIR/${pkg}/codeknife" "$INSTALL_DIR/codeknife"
         echo "Installed codeknife (${tag}) to $INSTALL_DIR/codeknife"
         return 0
       fi
