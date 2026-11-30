@@ -8,6 +8,8 @@ use codeknife_core::ir::MetricsIr;
 use codeknife_core::model::CodeModel;
 use serde::{Deserialize, Serialize};
 
+use crate::recipe_types::RefactorRecipe;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkOrderCategory {
@@ -72,6 +74,8 @@ pub struct WorkOrder {
     pub churn_commits: usize,
     pub max_crap: Option<f64>,
     pub findings: Vec<OrderFindingRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipes: Vec<RefactorRecipe>,
 }
 
 pub struct WorkOrderInput<'a> {

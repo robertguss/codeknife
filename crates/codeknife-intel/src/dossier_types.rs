@@ -10,6 +10,7 @@ use codeknife_core::ir::MetricsIr;
 use codeknife_core::model::CodeModel;
 use serde::{Deserialize, Serialize};
 
+use crate::recipe_types::RefactorRecipe;
 use crate::reuse::ReuseCandidate;
 use crate::work_orders::WorkOrder;
 
@@ -65,6 +66,8 @@ pub struct TargetDossier {
     pub churn_commits: usize,
     pub layer_rules: Vec<String>,
     pub reusable_peers: Vec<ReuseCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipes: Vec<RefactorRecipe>,
     pub excerpt: Option<SourceExcerpt>,
 }
 

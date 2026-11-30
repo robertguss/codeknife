@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use codeknife_core::config::Config;
-use codeknife_core::finding::{Blade, Finding, Severity, Span};
+use codeknife_core::finding::{Blade, Finding, RelatedSpan, Severity, Span};
 use codeknife_core::ir::CloneClusterMetric;
 use codeknife_core::model::CodeModel;
 
@@ -86,6 +86,14 @@ fn reinvented_helper_finding(cf: &Fragment, existing: &Fragment, sim: f64) -> Fi
     )
     .with_impact(65.0)
     .with_metric(pct)
+    .with_evidence(vec![RelatedSpan {
+        file: existing.file.clone(),
+        line: existing.start_line,
+        label: format!(
+            "existing {} ({} lines)",
+            existing.symbol, existing.line_count
+        ),
+    }])
 }
 
 fn best_existing_match<'a>(

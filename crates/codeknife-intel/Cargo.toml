@@ -12,9 +12,10 @@ description = "Cross-blade root-cause work orders, focused dossiers, and pre-wri
 anyhow.workspace = true
 codeknife-blast.workspace = true
 codeknife-core.workspace = true
+codeknife-lang.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tree-sitter.workspace = true
 
 [dev-dependencies]
-codeknife-lang.workspace = true
 tempfile.workspace = true

@@ -257,3 +257,120 @@ fn mcp_stdio_server_end_to_end() {
     );
     assert_eq!(msgs[5]["error"]["code"], -32601);
 }
+
+#[test]
+fn dossier_and_plan_grouped_emit_clone_and_lcom4_refactor_recipes() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/a.ts"),
+        "export function scoreOrder(items: number[], rate: number): number {\n\
+         let total = 0;\n\
+         const tag = \"order\";\n\
+         for (const item of items) {\n\
+           if (item > 10) {\n\
+             const taxed = item * rate;\n\
+             const rounded = Math.round(taxed);\n\
+             if (rounded > 5) {\n\
+               total += rounded;\n\
+             } else {\n\
+               total += item;\n\
+             }\n\
+           }\n\
+         }\n\
+         return tag.length + total;\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/b.ts"),
+        "export function scoreInvoice(rows: number[], mult: number): number {\n\
+         let acc = 0;\n\
+         const tag = \"invoice\";\n\
+         for (const row of rows) {\n\
+           if (row > 25) {\n\
+             const scaled = row * mult;\n\
+             const rounded = Math.round(scaled);\n\
+             if (rounded > 5) {\n\
+               acc += rounded;\n\
+             } else {\n\
+               acc += row;\n\
+             }\n\
+           }\n\
+         }\n\
+         return tag.length + acc;\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/hub.rs"),
+        "pub struct Hub {\n\
+         pub billing_total: i64,\n\
+         pub billing_rate: i64,\n\
+         pub cache_hits: u64,\n\
+         pub cache_size: u64,\n\
+         }\n\
+         impl Hub {\n\
+         pub fn billing_add(&mut self, n: i64) { self.billing_total += n * self.billing_rate; }\n\
+         pub fn billing_clear(&mut self) { self.billing_total = 0; }\n\
+         pub fn billing_tax(&self) -> i64 { self.billing_total * self.billing_rate }\n\
+         pub fn cache_hit(&mut self) { self.cache_hits += 1; }\n\
+         pub fn cache_grow(&mut self) { self.cache_size += self.cache_hits; }\n\
+         pub fn cache_ratio(&self) -> u64 { self.cache_hits + self.cache_size }\n\
+         }\n",
+    )
+    .unwrap();
+
+    let dossier_out = ck()
+        .args([
+            "--path",
+            &root.to_string_lossy(),
+            "--no-cache",
+            "--format",
+            "json",
+            "dossier",
+            "--top",
+            "10",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dossier_out.status.code(), Some(0));
+    let dossier_json: Value = serde_json::from_slice(&dossier_out.stdout).unwrap();
+    let recipes: Vec<&Value> = dossier_json["work_orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o.get("recipes").and_then(Value::as_array))
+        .flatten()
+        .collect();
+    assert!(
+        recipes.iter().any(|r| r["kind"] == "clone_extract"),
+        "expected clone_extract recipe in dossier JSON: {dossier_json}"
+    );
+    assert!(
+        recipes.iter().any(|r| r["kind"] == "cohesion_split"),
+        "expected cohesion_split recipe in dossier JSON: {dossier_json}"
+    );
+
+    let grouped_out = ck()
+        .args([
+            "--path",
+            &root.to_string_lossy(),
+            "--no-cache",
+            "--format",
+            "agent",
+            "plan",
+            "--grouped",
+            "--top",
+            "10",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(grouped_out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&grouped_out.stdout);
+    assert!(
+        text.contains("recipe: clone_extract") && text.contains("recipe: cohesion_split"),
+        "expected rendered recipes in plan --grouped:\n{text}"
+    );
+}

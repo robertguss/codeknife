@@ -140,6 +140,7 @@ fn build_file_target(
     )
     .ok();
     let bs = summarize_file_blast(blast.as_ref());
+    let excerpt = make_excerpt(&sf.path, &sf.source, (1, sf.total_lines), budget);
     TargetDossier {
         query: query.to_string(),
         resolved_kind: "file".into(),
@@ -156,12 +157,8 @@ fn build_file_target(
         churn_commits: input.churn_counts.get(&sf.path).copied().unwrap_or(0),
         layer_rules: matching_arch_rules(input.arch, &sf.path),
         reusable_peers: query_peers(input, &sf.path, &sf.path),
-        excerpt: Some(make_excerpt(
-            &sf.path,
-            &sf.source,
-            (1, sf.total_lines),
-            budget,
-        )),
+        recipes: Vec::new(),
+        excerpt: Some(excerpt),
     }
 }
 
@@ -190,6 +187,7 @@ fn build_item_target(
         churn_commits: input.churn_counts.get(&sf.path).copied().unwrap_or(0),
         layer_rules: matching_arch_rules(input.arch, &sf.path),
         reusable_peers: query_peers(input, &format!("{} {}", item.name, sf.path), &sf.path),
+        recipes: Vec::new(),
         excerpt: Some(make_excerpt(
             &sf.path,
             &sf.source,

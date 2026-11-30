@@ -198,6 +198,10 @@ fn append_target_section(dossier: &Dossier, lines: &mut Vec<String>) {
         t.entrypoints.join(", "),
         t.boundary_contracts.join(", ")
     ));
+    append_target_extras(t, lines);
+}
+
+fn append_target_extras(t: &codeknife_intel::TargetDossier, lines: &mut Vec<String>) {
     if !t.reusable_peers.is_empty() {
         lines.push("  REUSABLE PEERS:".into());
         for c in &t.reusable_peers {
@@ -205,6 +209,12 @@ fn append_target_section(dossier: &Dossier, lines: &mut Vec<String>) {
                 "    - {} ({}:{}, score={:.1}) -> {}",
                 c.symbol, c.file, c.start_line, c.score, c.reuse_hint
             ));
+        }
+    }
+    if !t.recipes.is_empty() {
+        lines.push("  REFACTOR RECIPES:".into());
+        for r in &t.recipes {
+            lines.push(format!("    - {}", r.summary_line()));
         }
     }
     if let Some(ref ex) = t.excerpt {
@@ -247,6 +257,9 @@ fn append_work_order_lines(orders: &[WorkOrder], lines: &mut Vec<String>) {
             o.end_line
         ));
         lines.push(format!("  cause: {}", o.root_cause));
+        for recipe in &o.recipes {
+            lines.push(format!("  recipe: {}", recipe.summary_line()));
+        }
         for step in &o.suggested_steps {
             lines.push(format!("  step: {step}"));
         }

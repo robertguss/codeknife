@@ -3,6 +3,11 @@
 pub mod dossier;
 mod dossier_target;
 pub mod dossier_types;
+pub mod recipe_types;
+mod recipes;
+mod recipes_clone;
+mod recipes_clone_ast;
+mod recipes_lcom;
 pub mod reuse;
 mod reuse_text;
 pub mod score;
@@ -11,6 +16,9 @@ pub mod work_orders;
 
 pub use dossier::build_dossier;
 pub use dossier_types::{Dossier, DossierInput, DossierSummary, SourceExcerpt, TargetDossier};
+pub use recipe_types::{
+    CloneDiffParam, CloneRefactorRecipe, CohesionSplitRecipe, RefactorRecipe, SplitPartition,
+};
 pub use reuse::{ReuseCandidate, ReuseQuery, ReuseReport, find_reusable_symbols};
 pub use score::{
     HISTORY_FILE, HistoryEntry, PillarScore, ScoreReport, append_history, attach_history,

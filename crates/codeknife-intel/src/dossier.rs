@@ -6,6 +6,7 @@ use codeknife_core::model::CodeModel;
 
 use crate::dossier_target::{build_target_details, filter_target_findings, make_excerpt};
 use crate::dossier_types::{Dossier, DossierInput, DossierSummary, SourceExcerpt};
+use crate::recipes::recipes_for_target;
 use crate::work_orders::{WorkOrder, WorkOrderInput, is_autofixable_rule, synthesize_work_orders};
 
 /// Synthesizes a compact, token-budgeted dossier in either repo mode or targeted symbol/file mode.
@@ -45,8 +46,14 @@ fn build_repo_dossier(input: &DossierInput<'_>, budget: usize) -> Result<Dossier
 }
 
 fn build_target_dossier(input: &DossierInput<'_>, query: &str, budget: usize) -> Result<Dossier> {
-    let target = build_target_details(input, query, budget)?;
+    let mut target = build_target_details(input, query, budget)?;
     let scoped: Vec<Finding> = filter_target_findings(input.findings, &target);
+    target.recipes = recipes_for_target(
+        input.model,
+        input.graph,
+        (&target.file, target.symbol.as_deref()),
+        &scoped,
+    );
     let autofixable = scoped
         .iter()
         .filter(|f| f.severity != Severity::Info && is_autofixable_rule(&f.rule))

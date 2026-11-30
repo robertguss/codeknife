@@ -9,6 +9,7 @@ use codeknife_core::hash::xxh3_hex;
 use codeknife_core::ir::MetricsIr;
 use codeknife_core::model::CodeModel;
 
+use crate::recipes::recipes_for_findings;
 use crate::work_order_types::categorize_finding;
 pub use crate::work_order_types::{
     OrderFindingRef, WorkOrder, WorkOrderCategory, WorkOrderInput, is_autofixable_rule,
@@ -27,19 +28,27 @@ pub fn synthesize_work_orders(input: &WorkOrderInput<'_>) -> Vec<WorkOrder> {
         clusters.entry(cluster_key(f)).or_default().push(f);
     }
 
-    let mut orders: Vec<WorkOrder> = clusters
+    let mut pairs: Vec<(WorkOrder, Vec<&Finding>)> = clusters
         .into_iter()
-        .map(|(key, group)| build_order(&key, group, input, &crap_map))
+        .map(|(key, mut group)| {
+            let order = build_order(&key, &mut group, input, &crap_map);
+            (order, group)
+        })
         .collect();
-    sort_orders(&mut orders);
-    orders.truncate(input.top.max(1));
+    sort_order_pairs(&mut pairs);
+    pairs.truncate(input.top.max(1));
 
-    for (idx, order) in orders.iter_mut().enumerate() {
-        order.rank = idx + 1;
-        enrich_blast(input.model, input.graph, order);
-        order.suggested_steps = build_steps(order);
-    }
-    orders
+    pairs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (mut order, group))| {
+            order.rank = idx + 1;
+            enrich_blast(input.model, input.graph, &mut order);
+            order.recipes = recipes_for_findings(input.model, input.graph, &group);
+            order.suggested_steps = build_steps(&order);
+            order
+        })
+        .collect()
 }
 
 fn cluster_key(f: &Finding) -> String {
@@ -111,19 +120,14 @@ fn compute_order_metrics(
 
 fn build_order(
     key: &str,
-    mut group: Vec<&Finding>,
+    group: &mut [&Finding],
     input: &WorkOrderInput<'_>,
     crap_map: &HashMap<(&str, &str), f64>,
 ) -> WorkOrder {
-    group.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then_with(|| b.impact_score.total_cmp(&a.impact_score))
-            .then_with(|| a.location.start_line.cmp(&b.location.start_line))
-    });
+    sort_finding_group(group);
     let primary = group[0];
     let category = categorize_finding(primary);
-    let m = compute_order_metrics(&group, input, crap_map);
+    let m = compute_order_metrics(group, input, crap_map);
     WorkOrder {
         id: format!("WO-{}", &xxh3_hex(key.as_bytes())[..8]),
         rank: 0,
@@ -138,7 +142,7 @@ fn build_order(
         autofixable: m.rules.iter().any(|r| is_autofixable_rule(r)),
         rules: m.rules,
         finding_count: group.len(),
-        root_cause: build_root_cause(primary, &group),
+        root_cause: build_root_cause(primary, group),
         suggested_steps: Vec::new(),
         blast_callers: 0,
         blast_files: 0,
@@ -146,8 +150,18 @@ fn build_order(
         boundary_contracts: Vec::new(),
         churn_commits: m.churn_commits,
         max_crap: m.max_crap,
-        findings: collect_finding_refs(&group),
+        findings: collect_finding_refs(group),
+        recipes: Vec::new(),
     }
+}
+
+fn sort_finding_group(group: &mut [&Finding]) {
+    group.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| b.impact_score.total_cmp(&a.impact_score))
+            .then_with(|| a.location.start_line.cmp(&b.location.start_line))
+    });
 }
 
 fn group_line_span(group: &[&Finding]) -> (usize, usize) {
@@ -243,8 +257,8 @@ fn build_root_cause(primary: &Finding, group: &[&Finding]) -> String {
     )
 }
 
-fn sort_orders(orders: &mut [WorkOrder]) {
-    orders.sort_by(|a, b| {
+fn sort_order_pairs(pairs: &mut [(WorkOrder, Vec<&Finding>)]) {
+    pairs.sort_by(|(a, _), (b, _)| {
         b.priority_score
             .total_cmp(&a.priority_score)
             .then_with(|| b.severity.cmp(&a.severity))
@@ -296,6 +310,9 @@ fn build_steps(order: &WorkOrder) -> Vec<String> {
                 .into(),
         );
     }
+    if let Some(recipe) = order.recipes.first() {
+        steps.push(format!("Recipe: {}", recipe.summary_line()));
+    }
     if let Some(first) = order.findings.first()
         && !first.fix_hint.is_empty()
     {
@@ -313,6 +330,6 @@ fn build_steps(order: &WorkOrder) -> Vec<String> {
             order.symbol.as_deref().unwrap_or(&order.file)
         ));
     }
-    steps.truncate(3);
+    steps.truncate(4);
     steps
 }
