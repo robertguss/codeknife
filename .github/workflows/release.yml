@@ -110,10 +110,11 @@ jobs:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/codeknife-*.tar.gz dist/SHA256SUMS.txt --clobber
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/codeknife-*.tar.gz dist/SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber
           else
             gh release create "$TAG" dist/codeknife-*.tar.gz dist/SHA256SUMS.txt \
+              --repo "${GITHUB_REPOSITORY}" \
               --title "$TAG" \
               --generate-notes
           fi
