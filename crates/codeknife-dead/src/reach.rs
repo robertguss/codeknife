@@ -5,6 +5,8 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use codeknife_core::finding::{Blade, Finding, Severity, Span};
 use codeknife_core::model::{CodeModel, Item, ItemId, NodeId, Visibility};
 
+use crate::edits::has_entrypoint_attribute;
+
 pub(crate) fn bfs_reachable(model: &CodeModel, include_tests: bool) -> HashSet<ItemId> {
     let adj = build_call_adjacency(model, include_tests);
     let mut visited = HashSet::new();
@@ -48,7 +50,11 @@ fn seed_root_items(
 }
 
 fn is_reachability_root(model: &CodeModel, item: &Item, include_tests: bool) -> bool {
-    if item.is_entrypoint || item.trait_impl || (include_tests && item.is_test) {
+    if item.is_entrypoint
+        || item.trait_impl
+        || (include_tests && item.is_test)
+        || has_entrypoint_attribute(model.file(item.file), item)
+    {
         return true;
     }
     if item.visibility != Visibility::Public {

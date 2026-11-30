@@ -3,15 +3,16 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use codeknife_arch::{ArchOptions, analyze as analyze_arch};
+use codeknife_arch::{ArchOptions, analyze as analyze_arch, infer_arch};
 use codeknife_blast::{BlastOptions, analyze as analyze_blast};
 use codeknife_churn::{ChurnOptions, analyze as analyze_churn};
 use codeknife_clones::analyze as analyze_clones;
 use codeknife_comments::{CommentsOptions, analyze as analyze_comments};
-use codeknife_core::config::ArchConfig;
+use codeknife_core::config::{ARCH_FILE, ArchConfig};
 use codeknife_dead::{DeadOptions, analyze as analyze_dead};
 use codeknife_deps::{DepsOptions, analyze as analyze_deps};
 use codeknife_docs::{DocsOptions, analyze as analyze_docs};
+use codeknife_format::ResolvedFormat;
 use codeknife_mutate::{MutateOptions, analyze as analyze_mutate};
 use codeknife_sec::analyze as analyze_sec;
 use codeknife_slop::analyze as analyze_slop;
@@ -19,7 +20,7 @@ use codeknife_tests::{TestsOptions, analyze as analyze_tests};
 
 use crate::cli::Command;
 use crate::context::{AnalysisContext, load_context};
-use crate::report::{CliEnv, blade_report};
+use crate::report::{CliEnv, blade_report, resolve_output_path};
 
 pub(crate) fn dispatch_blade(env: &CliEnv<'_>) -> Result<u8> {
     let started = Instant::now();
@@ -51,24 +52,49 @@ fn dispatch_static_a(env: &CliEnv<'_>, ctx: &AnalysisContext, started: Instant) 
             let r = analyze_comments(&ctx.model, &ctx.cfg, ctx.changed.as_ref(), opts)?;
             blade_report("comments", ctx, env, (r.findings, r.notes, started))
         }
-        Command::Arch { layers } => {
-            let arch_over = layers
-                .as_ref()
-                .map(|p| ArchConfig::parse_toml(&std::fs::read_to_string(p)?))
-                .transpose()?;
-            let opts = ArchOptions {
-                arch: arch_over.as_ref().or(ctx.arch.as_ref()),
-                changed_files: ctx.changed.as_ref(),
-            };
-            let f = analyze_arch(&ctx.model, &ctx.graph, &ctx.cfg, &opts)?;
-            blade_report("arch", ctx, env, (f, Vec::new(), started))
-        }
+        Command::Arch { .. } => run_arch_cmd(env, ctx, started),
         Command::Clones { threshold } => {
             let r = analyze_clones(&ctx.model, &ctx.cfg, ctx.changed.as_ref(), *threshold)?;
             blade_report("clones", ctx, env, (r.findings, Vec::new(), started))
         }
         _ => Ok(0),
     }
+}
+
+fn run_arch_cmd(env: &CliEnv<'_>, ctx: &AnalysisContext, started: Instant) -> Result<u8> {
+    let Command::Arch {
+        layers,
+        infer,
+        write,
+    } = &env.cli.command
+    else {
+        return Ok(0);
+    };
+    if *infer {
+        let inferred = infer_arch(&ctx.model, &ctx.graph);
+        if *write {
+            let rel = layers.as_deref().unwrap_or(std::path::Path::new(ARCH_FILE));
+            let target = resolve_output_path(env.root, rel);
+            std::fs::write(&target, &inferred.toml)?;
+            eprintln!("wrote {}", target.display());
+        }
+        if matches!(env.format, ResolvedFormat::Json | ResolvedFormat::Sarif) {
+            println!("{}", serde_json::to_string_pretty(&inferred)?);
+        } else {
+            print!("{}", inferred.toml);
+        }
+        return Ok(0);
+    }
+    let arch_over = layers
+        .as_ref()
+        .map(|p| ArchConfig::parse_toml(&std::fs::read_to_string(p)?))
+        .transpose()?;
+    let opts = ArchOptions {
+        arch: arch_over.as_ref().or(ctx.arch.as_ref()),
+        changed_files: ctx.changed.as_ref(),
+    };
+    let f = analyze_arch(&ctx.model, &ctx.graph, &ctx.cfg, &opts)?;
+    blade_report("arch", ctx, env, (f, Vec::new(), started))
 }
 
 fn dispatch_static_b(env: &CliEnv<'_>, ctx: &AnalysisContext, started: Instant) -> Result<u8> {
@@ -110,10 +136,11 @@ fn dispatch_runtime_a(env: &CliEnv<'_>, ctx: &AnalysisContext, started: Instant)
             jobs,
             mutate_all,
         } => {
+            let resolved_cmd = resolve_mutate_test_cmd(ctx, test_command);
             let opts = MutateOptions {
                 scan_only: *scan,
                 top_crap: *top,
-                test_command: test_command.clone(),
+                test_command: resolved_cmd,
                 coverage_path: coverage.clone(),
                 jobs: *jobs,
                 mutate_all: *mutate_all,
@@ -124,6 +151,15 @@ fn dispatch_runtime_a(env: &CliEnv<'_>, ctx: &AnalysisContext, started: Instant)
         }
         _ => Ok(0),
     }
+}
+
+fn resolve_mutate_test_cmd(ctx: &AnalysisContext, explicit: &Option<String>) -> Option<String> {
+    if explicit.is_some() {
+        return explicit.clone();
+    }
+    let changed = ctx.changed.as_ref().filter(|c| !c.is_empty())?;
+    let plan = codeknife_fix::smart_test::plan_smart_tests(&ctx.model, &ctx.graph, changed);
+    (plan.commands.len() == 1).then(|| plan.commands[0].clone())
 }
 
 fn dispatch_runtime_b(env: &CliEnv<'_>, ctx: &AnalysisContext, started: Instant) -> Result<u8> {

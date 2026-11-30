@@ -8,22 +8,17 @@ use ignore::WalkBuilder;
 
 pub use crate::lockfiles::DuplicateMajor;
 use crate::lockfiles::{parse_cargo_lock, parse_npm_lock};
+use crate::lockfiles_extra::{parse_bun_lock, parse_pnpm_lock, parse_yarn_lock};
+use crate::manifests_python::{parse_pyproject, parse_requirements_txt};
 
-#[derive(Debug, Clone)]
-pub struct DeclaredDep {
-    pub name: String,
-    pub ecosystem: Language,
-    pub manifest_path: String,
-    pub line: usize,
-    pub is_dev: bool,
-}
-
+pub use crate::manifest_types::DeclaredDep;
 #[derive(Debug, Clone, Default)]
 pub struct ManifestInventory {
     pub declared: Vec<DeclaredDep>,
     pub duplicates: Vec<DuplicateMajor>,
     pub npm_lifecycle_scripts: Vec<(String, String)>,
     pub workspace_crates: BTreeSet<String>,
+    pub js_workspace_pkgs: BTreeSet<String>,
     pub go_modules: Vec<String>,
     pub python_packages: BTreeSet<String>,
 }
@@ -76,14 +71,21 @@ fn dispatch_manifest(abs: &Path, rel_str: &str, inv: &mut ManifestInventory) {
         "Cargo.toml" => {
             parse_cargo_toml(abs, rel_str, &mut inv.declared, &mut inv.workspace_crates)
         }
-        "Cargo.lock" => parse_cargo_lock(abs, rel_str, &mut inv.duplicates),
-        "package.json" => parse_package_json(abs, rel_str, &mut inv.declared),
+        "Cargo.lock" | "uv.lock" | "poetry.lock" => {
+            parse_cargo_lock(abs, rel_str, &mut inv.duplicates)
+        }
+        "package.json" => {
+            parse_package_json(abs, rel_str, &mut inv.declared, &mut inv.js_workspace_pkgs)
+        }
         "package-lock.json" => parse_npm_lock(
             abs,
             rel_str,
             &mut inv.duplicates,
             &mut inv.npm_lifecycle_scripts,
         ),
+        "pnpm-lock.yaml" => parse_pnpm_lock(abs, rel_str, &mut inv.duplicates),
+        "yarn.lock" => parse_yarn_lock(abs, rel_str, &mut inv.duplicates),
+        "bun.lock" => parse_bun_lock(abs, rel_str, &mut inv.duplicates),
         "pyproject.toml" => {
             parse_pyproject(abs, rel_str, &mut inv.declared, &mut inv.python_packages)
         }
@@ -110,6 +112,15 @@ fn parse_cargo_toml(
         }
         if t.starts_with('[') && t.ends_with(']') {
             section = t.trim_matches(['[', ']']).to_string();
+            record_cargo_table_dep(
+                CargoTableCtx {
+                    raw: &raw,
+                    rel,
+                    section: &section,
+                },
+                idx + 1,
+                out,
+            );
             continue;
         }
         parse_cargo_kv((idx + 1, t, rel, &section), out, workspace_crates);
@@ -135,10 +146,7 @@ fn parse_cargo_kv(
         }
         return;
     }
-    let is_dep_sec = matches!(
-        section,
-        "dependencies" | "workspace.dependencies" | "dev-dependencies" | "build-dependencies"
-    );
+    let is_dep_sec = cargo_dep_section(section).is_some();
     let name = key.trim().trim_matches('"');
     if !is_dep_sec || val.contains("path =") || name.is_empty() || name.contains('.') {
         return;
@@ -148,22 +156,138 @@ fn parse_cargo_kv(
         ecosystem: Language::Rust,
         manifest_path: rel.to_string(),
         line,
-        is_dev: !matches!(section, "dependencies" | "workspace.dependencies"),
+        is_dev: cargo_dep_section(section).unwrap_or(true),
     });
 }
 
-fn parse_package_json(abs: &Path, rel: &str, out: &mut Vec<DeclaredDep>) {
+fn cargo_dep_section(section: &str) -> Option<bool> {
+    match section {
+        "dependencies" | "workspace.dependencies" => return Some(false),
+        "dev-dependencies" | "build-dependencies" => return Some(true),
+        _ => {}
+    }
+    let target_dep = section.starts_with("target.")
+        && (section.ends_with(".dependencies")
+            || section.ends_with(".dev-dependencies")
+            || section.ends_with(".build-dependencies"));
+    target_dep.then_some(true)
+}
+
+fn cargo_table_dep_header(section: &str) -> Option<(String, bool)> {
+    for (prefix, is_dev) in [
+        ("workspace.dependencies.", false),
+        ("dependencies.", false),
+        ("dev-dependencies.", true),
+        ("build-dependencies.", true),
+    ] {
+        if let Some(name) = section.strip_prefix(prefix) {
+            return clean_cargo_table_name(name).map(|n| (n, is_dev));
+        }
+    }
+    if !section.starts_with("target.") {
+        return None;
+    }
+    for marker in [
+        ".dependencies.",
+        ".dev-dependencies.",
+        ".build-dependencies.",
+    ] {
+        if let Some(pos) = section.find(marker) {
+            let name = &section[pos + marker.len()..];
+            return clean_cargo_table_name(name).map(|n| (n, true));
+        }
+    }
+    None
+}
+
+fn clean_cargo_table_name(raw: &str) -> Option<String> {
+    let name = raw.trim().trim_matches('"').trim_matches('\'');
+    (!name.is_empty() && !name.contains(['[', ']'])).then(|| name.to_string())
+}
+
+struct CargoTableCtx<'a> {
+    raw: &'a str,
+    rel: &'a str,
+    section: &'a str,
+}
+
+fn record_cargo_table_dep(ctx: CargoTableCtx<'_>, header_line: usize, out: &mut Vec<DeclaredDep>) {
+    let Some((name, is_dev)) = cargo_table_dep_header(ctx.section) else {
+        return;
+    };
+    let body = cargo_table_body(ctx.raw, header_line);
+    if body.lines().any(|l| l.trim_start().starts_with("path =")) {
+        return;
+    }
+    let package = body.lines().find_map(|l| {
+        l.trim_start()
+            .strip_prefix("package")
+            .and_then(|r| r.trim_start().strip_prefix('='))
+            .map(|v| v.trim().trim_matches('"').to_string())
+    });
+    out.push(DeclaredDep {
+        name: package.unwrap_or(name),
+        ecosystem: Language::Rust,
+        manifest_path: ctx.rel.to_string(),
+        line: header_line,
+        is_dev,
+    });
+}
+
+fn cargo_table_body(raw: &str, header_line: usize) -> String {
+    raw.lines()
+        .skip(header_line)
+        .take_while(|l| !(l.trim().starts_with('[') && l.trim().ends_with(']')))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn parse_package_json(
+    abs: &Path,
+    rel: &str,
+    out: &mut Vec<DeclaredDep>,
+    js_pkgs: &mut BTreeSet<String>,
+) {
     let Ok(raw) = std::fs::read_to_string(abs) else {
         return;
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return;
     };
-    for (field, is_dev) in [("dependencies", false), ("devDependencies", true)] {
+    if let Some(pkg_name) = val.get("name").and_then(|v| v.as_str()) {
+        let norm = normalize_js_pkg(pkg_name);
+        if !norm.is_empty() {
+            js_pkgs.insert(norm);
+        }
+    }
+    for (field, is_dev) in [
+        ("dependencies", false),
+        ("devDependencies", true),
+        ("peerDependencies", true),
+        ("optionalDependencies", true),
+    ] {
         if let Some(obj) = val.get(field).and_then(|v| v.as_object()) {
             collect_pkg_json_section(obj, (&raw, rel, is_dev), out);
         }
     }
+}
+
+/// Normalizes an npm/JS package name (preserving `@scope/name` while stripping subpaths).
+pub(crate) fn normalize_js_pkg(raw: &str) -> String {
+    if raw.starts_with('@') {
+        let mut parts = raw.splitn(3, '/');
+        if let (Some(scope), Some(name)) = (parts.next(), parts.next()) {
+            return format!("{scope}/{name}")
+                .replace('-', "_")
+                .to_ascii_lowercase();
+        }
+        return raw.replace('-', "_").to_ascii_lowercase();
+    }
+    raw.split('/')
+        .next()
+        .unwrap_or(raw)
+        .replace('-', "_")
+        .to_ascii_lowercase()
 }
 
 fn collect_pkg_json_section(
@@ -187,82 +311,6 @@ fn collect_pkg_json_section(
             is_dev,
         });
     }
-}
-
-fn parse_pyproject(
-    abs: &Path,
-    rel: &str,
-    out: &mut Vec<DeclaredDep>,
-    py_pkgs: &mut BTreeSet<String>,
-) {
-    let Ok(raw) = std::fs::read_to_string(abs) else {
-        return;
-    };
-    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
-        return;
-    };
-    let Some(project) = val.get("project") else {
-        return;
-    };
-    if let Some(norm) = project
-        .get("name")
-        .and_then(|n| n.as_str())
-        .map(|s| s.replace('-', "_").to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-    {
-        py_pkgs.insert(norm);
-    }
-    if let Some(deps) = project.get("dependencies").and_then(|d| d.as_array()) {
-        collect_pyproject_deps(deps, rel, out);
-    }
-}
-
-fn collect_pyproject_deps(deps: &[toml::Value], rel: &str, out: &mut Vec<DeclaredDep>) {
-    for name in deps
-        .iter()
-        .filter_map(|d| d.as_str())
-        .map(extract_py_req_name)
-    {
-        if !name.is_empty() {
-            out.push(DeclaredDep {
-                name,
-                ecosystem: Language::Python,
-                manifest_path: rel.to_string(),
-                line: 1,
-                is_dev: false,
-            });
-        }
-    }
-}
-
-fn parse_requirements_txt(abs: &Path, rel: &str, out: &mut Vec<DeclaredDep>) {
-    let Ok(raw) = std::fs::read_to_string(abs) else {
-        return;
-    };
-    for (idx, line) in raw.lines().enumerate() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with('-') {
-            continue;
-        }
-        let name = extract_py_req_name(t);
-        if !name.is_empty() {
-            out.push(DeclaredDep {
-                name,
-                ecosystem: Language::Python,
-                manifest_path: rel.to_string(),
-                line: idx + 1,
-                is_dev: false,
-            });
-        }
-    }
-}
-
-fn extract_py_req_name(spec: &str) -> String {
-    spec.split(['=', '<', '>', '!', ';', '[', ' '])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string()
 }
 
 fn parse_go_mod(abs: &Path, rel: &str, out: &mut Vec<DeclaredDep>, go_modules: &mut Vec<String>) {

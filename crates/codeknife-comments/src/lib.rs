@@ -12,7 +12,7 @@ use codeknife_core::finding::{Blade, Finding, Severity, Span};
 use codeknife_core::model::{CodeModel, RawComment, SourceFile, SuppressionKind};
 use rayon::prelude::*;
 
-use crate::classify::{ClassifyRequest, CommentClass, classify_comment};
+use crate::classify::{CommentClass, FileClassifyRequest, classify_file_comments};
 use crate::strip::{apply_edits_verified, plan_strip_edits};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -61,13 +61,18 @@ fn process_file(
 ) -> FileCommentOutcome {
     let mut scanner = FileCommentScanner {
         file,
-        cfg,
-        opts,
         strippable: Vec::new(),
         findings: Vec::new(),
     };
-    for c in &file.comments {
-        scanner.inspect(c);
+    let classes = classify_file_comments(&FileClassifyRequest {
+        comments: &file.comments,
+        lang: file.language,
+        path: &file.path,
+        cfg,
+        strip_pub_docs: opts.strip_pub_docs,
+    });
+    for (c, classified) in file.comments.iter().zip(classes.iter()) {
+        scanner.inspect(c, classified);
     }
     push_suppression_findings(file, &mut scanner.findings);
     let strip_count = scanner.strippable.len();
@@ -82,22 +87,12 @@ fn process_file(
 
 struct FileCommentScanner<'a> {
     file: &'a SourceFile,
-    cfg: &'a Config,
-    opts: CommentsOptions,
     strippable: Vec<&'a RawComment>,
     findings: Vec<Finding>,
 }
 
 impl<'a> FileCommentScanner<'a> {
-    fn inspect(&mut self, c: &'a RawComment) {
-        let req = ClassifyRequest {
-            comment: c,
-            lang: self.file.language,
-            path: &self.file.path,
-            cfg: self.cfg,
-            strip_pub_docs: self.opts.strip_pub_docs,
-        };
-        let classified = classify_comment(&req);
+    fn inspect(&mut self, c: &'a RawComment, classified: &crate::classify::ClassifiedComment) {
         let mut span = Span::lines(&self.file.path, c.start_line, c.end_line);
         if let Some(sym) = &c.enclosing_symbol {
             span = span.with_symbol(sym.clone());
@@ -151,7 +146,11 @@ fn strippable_comment_finding(class: CommentClass, reason: &str, span: Span) -> 
 }
 
 fn push_suppression_findings(file: &SourceFile, findings: &mut Vec<Finding>) {
-    for sup in &file.suppressions {
+    for sup in file
+        .suppressions
+        .iter()
+        .filter(|sup| !(file.is_test_file && sup.marker == "@ts-expect-error"))
+    {
         let sev = if sup.kind == SuppressionKind::Safety {
             Severity::Warning
         } else {
@@ -327,6 +326,70 @@ func main() {
                 .any(|f| f.rule == "CK_CMT_AI_RESIDUE" || f.rule == "CK_CMT_CORPSE"),
             "unexpected false slop findings: {:?}",
             res.findings
+        );
+    }
+    #[test]
+    fn protects_ai_residue_final_line_inside_prose_block() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("py")).unwrap();
+        std::fs::write(
+            root.join("py/mock.py"),
+            "# Allow handler...\n# If it is, then ... to actually\n# return the result.\ndef handler():\n    return 1\n",
+        )
+        .unwrap();
+        let model = build_code_model(root, &Config::default()).unwrap();
+        let res = analyze(&model, &Config::default(), None, CommentsOptions::default()).unwrap();
+        assert!(
+            !res.findings.iter().any(|f| f.location.file == "py/mock.py"),
+            "prose block must stay intact: {:?}",
+            res.findings
+        );
+    }
+
+    #[test]
+    fn protects_doctests_prose_blocks_and_test_ts_expect_error() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("py")).unwrap();
+        std::fs::write(
+            root.join("py/client.py"),
+            "# Lazily import 'netrc'.\n# There's no need to import it eagerly.\n# >>> client.base_url\ndef client():\n    return 1\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("ts")).unwrap();
+        std::fs::write(
+            root.join("ts/types.test.ts"),
+            "test('types', () => {\n  // @ts-expect-error intentionally invalid\n  const x: number = 'no';\n});\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("ts/prod.ts"),
+            "export const x = 1;\n// @ts-expect-error intentionally invalid\nexport const y: number = 'no';\n",
+        )
+        .unwrap();
+
+        let cfg = Config::default();
+        let model = build_code_model(root, &cfg).unwrap();
+        let res = analyze(&model, &cfg, None, CommentsOptions::default()).unwrap();
+        assert!(
+            !res.findings
+                .iter()
+                .any(|f| f.location.file == "py/client.py"),
+            "prose/doctest block must stay intact: {:?}",
+            res.findings
+        );
+        assert!(
+            !res.findings.iter().any(|f| {
+                f.rule == "CK_CMT_SUPPRESSION" && f.location.file == "ts/types.test.ts"
+            }),
+            "test @ts-expect-error must be accepted: {:?}",
+            res.findings
+        );
+        assert!(
+            res.findings
+                .iter()
+                .any(|f| { f.rule == "CK_CMT_SUPPRESSION" && f.location.file == "ts/prod.ts" })
         );
     }
 }

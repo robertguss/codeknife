@@ -144,6 +144,7 @@ fn record_ref_node(dialect: &RefDialect<'_>, node: Node<'_>, sink: &mut RefSink<
     {
         push_call_ref(txt, line, sink);
     } else if kind == dialect.field_kind
+        && !is_call_function_node(node, dialect.call_kind)
         && let (Some(obj), Some(prop)) = (
             node.child_by_field_name(dialect.obj_field),
             node.child_by_field_name(dialect.prop_field),
@@ -152,6 +153,15 @@ fn record_ref_node(dialect: &RefDialect<'_>, node: Node<'_>, sink: &mut RefSink<
     {
         sink.record_field_access(dialect.self_ident, o_txt, p_txt, line);
     }
+}
+
+fn is_call_function_node(node: Node<'_>, call_kind: &str) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == call_kind
+            && parent
+                .child_by_field_name("function")
+                .is_some_and(|f| f.id() == node.id())
+    })
 }
 
 fn push_call_ref(txt: &str, line: usize, sink: &mut RefSink<'_>) {
@@ -269,4 +279,39 @@ fn forwarder_target(expr: &str) -> Option<ExtractedWrapper> {
         });
     }
     None
+}
+
+/// Returns `true` when `body` mutates a field on the receiver (`self.` / `this.` / `<recv>.`).
+#[must_use]
+pub fn body_mutates_receiver_field(body: Node<'_>, src: &[u8], self_prefix: &str) -> bool {
+    if self_prefix.is_empty() {
+        return false;
+    }
+    let mut stack = vec![body];
+    while let Some(n) = stack.pop() {
+        if is_receiver_field_mutation(n, src, self_prefix) {
+            return true;
+        }
+        let mut cursor = n.walk();
+        for c in n.children(&mut cursor) {
+            stack.push(c);
+        }
+    }
+    false
+}
+
+fn is_receiver_field_mutation(n: Node<'_>, src: &[u8], self_prefix: &str) -> bool {
+    let lhs = match n.kind() {
+        "assignment_expression"
+        | "augmented_assignment_expression"
+        | "assignment"
+        | "augmented_assignment"
+        | "assignment_statement" => n.child_by_field_name("left"),
+        "update_expression" | "inc_statement" => n
+            .child_by_field_name("argument")
+            .or_else(|| n.named_child(0)),
+        _ => None,
+    };
+    lhs.and_then(|l| l.utf8_text(src).ok())
+        .is_some_and(|t| t.trim_start().starts_with(self_prefix))
 }

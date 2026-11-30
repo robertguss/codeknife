@@ -7,8 +7,8 @@ use tree_sitter::{Node, Tree};
 use crate::hygiene::FileHygieneCtx;
 
 pub(crate) struct FileAstScanner<'a> {
-    file: &'a SourceFile,
-    bytes: &'a [u8],
+    pub(crate) file: &'a SourceFile,
+    pub(crate) bytes: &'a [u8],
     test_ranges: Vec<(usize, usize)>,
     async_ranges: Vec<(usize, usize, &'a str)>,
     hygiene: FileHygieneCtx<'a>,
@@ -151,7 +151,15 @@ impl<'a> FileAstScanner<'a> {
             Language::TypeScript | Language::JavaScript => {
                 self.check_ts_type_escapes(node.kind(), txt, (line, end_line), out);
             }
-            Language::Rust => self.check_rust_escapes(node, (line, end_line), out),
+            Language::Rust => crate::rust_escapes::check_rust_escapes(
+                &crate::rust_escapes::RustEscapeCtx {
+                    file: self.file,
+                    bytes: self.bytes,
+                },
+                node,
+                (line, end_line),
+                out,
+            ),
             _ => {}
         }
     }
@@ -193,60 +201,6 @@ impl<'a> FileAstScanner<'a> {
                 .with_impact(45.0),
             );
         }
-    }
-
-    fn check_rust_escapes(
-        &self,
-        node: Node<'_>,
-        (line, end_line): (usize, usize),
-        out: &mut Vec<Finding>,
-    ) {
-        if node.kind() == "call_expression" {
-            self.check_rust_unwrap(node, line, out);
-        } else if node.kind() == "unsafe_block" && !self.has_safety_comment(line) {
-            out.push(
-                Finding::new(
-                    "CK_SLOP_TYPE_ESCAPE",
-                    Blade::Slop,
-                    Severity::Error,
-                    Span::lines(&self.file.path, line, end_line),
-                )
-                .with_advice(
-                    "`unsafe` block missing `// SAFETY:` invariant justification",
-                    "Document why invariants hold in a `// SAFETY: ...` comment above the `unsafe` block.",
-                )
-                .with_impact(75.0),
-            );
-        }
-    }
-
-    fn check_rust_unwrap(&self, node: Node<'_>, line: usize, out: &mut Vec<Finding>) {
-        if let Some(func) = node.child_by_field_name("function")
-            && let Ok(ftxt) = func.utf8_text(self.bytes)
-            && (ftxt.ends_with(".unwrap") || ftxt.ends_with(".expect"))
-        {
-            let tail = ftxt.rsplit('.').next().unwrap_or("unwrap");
-            out.push(
-                Finding::new(
-                    "CK_SLOP_TYPE_ESCAPE",
-                    Blade::Slop,
-                    Severity::Warning,
-                    Span::lines(&self.file.path, line, line),
-                )
-                .with_advice(
-                    format!("panic-prone `{tail}` in production code"),
-                    "Propagate `Result`/`Option` cleanly with `?` or `.ok_or(...)` instead of panicking.",
-                )
-                .with_impact(55.0),
-            );
-        }
-    }
-
-    fn has_safety_comment(&self, line: usize) -> bool {
-        self.file.comments.iter().any(|c| {
-            (c.end_line == line || c.end_line + 1 == line)
-                && c.text.to_ascii_uppercase().contains("SAFETY:")
-        })
     }
 
     fn check_async_and_leaks(

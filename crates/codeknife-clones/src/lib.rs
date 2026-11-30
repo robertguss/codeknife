@@ -174,4 +174,35 @@ export function processInvoiceB(rows: number[], mult: number): number {
                 .any(|f| f.rule == "CK_CLONE_REINVENTED_HELPER")
         );
     }
+    #[test]
+    fn skips_tutorial_fixture_dto_shapes_but_detects_source_dtos() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("docs_src")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let body = "class UserShape:\n    id: str\n    email: str\n    name: str\n    role: str\n";
+        std::fs::write(root.join("docs_src/tutorial001.py"), body).unwrap();
+        std::fs::write(
+            root.join("docs_src/tutorial002.py"),
+            body.replace("UserShape", "UserShape2"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/a.py"),
+            body.replace("UserShape", "UserPayload"),
+        )
+        .unwrap();
+        std::fs::write(root.join("src/b.py"), body.replace("UserShape", "UserDto")).unwrap();
+
+        let cfg = Config::default();
+        let model = build_code_model(root, &cfg).unwrap();
+        let res = analyze(&model, &cfg, None, None).unwrap();
+        let dto: Vec<_> = res
+            .findings
+            .iter()
+            .filter(|f| f.rule == "CK_CLONE_DTO_SHAPE")
+            .collect();
+        assert_eq!(dto.len(), 1, "unexpected DTO findings: {:?}", res.findings);
+        assert!(dto[0].location.file.starts_with("src/"));
+    }
 }

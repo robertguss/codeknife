@@ -8,17 +8,23 @@ use clap::CommandFactory;
 use codeknife_core::baseline::{BASELINE_FILE, Baseline, run_merge_driver};
 use codeknife_core::config::{ARCH_FILE, ArchConfig, CONFIG_FILE, Config};
 use codeknife_core::finding::{Finding, Severity};
+use codeknife_intel::{WorkOrderInput, synthesize_work_orders};
 use codeknife_map::{MapInput, MapSummary, generate_map};
 use codeknife_mutate::{MutateOptions, analyze as analyze_mutate};
 
 use crate::blades::dispatch_blade;
-use crate::cli::{BaselineAction, CheckTier, Cli, Command, HookTarget};
+use crate::cli::{BaselineAction, CheckTier, Cli, Command};
 use crate::context::{AnalysisContext, load_context, sort_findings};
+use crate::fix_cmd::{cmd_fix, cmd_smart_test};
 use crate::hook::run_stdin_hook;
+use crate::intel_cmd::{cmd_dossier, cmd_reuse, render_work_orders};
+use crate::mcp::cmd_mcp;
 use crate::metrics::rank_plan_findings;
 use crate::report::{CliEnv, ReportParams, emit_report, resolve_output_path};
 use crate::runner::{StaticSuiteResult, SuiteRequest, run_static_suite};
+use crate::score_cmd::cmd_score;
 use crate::skill::BUNDLED_SKILL;
+use crate::verify_cmd::cmd_verify;
 
 pub(crate) fn dispatch_command(env: &CliEnv<'_>) -> Result<u8> {
     match &env.cli.command {
@@ -32,28 +38,48 @@ pub(crate) fn dispatch_command(env: &CliEnv<'_>) -> Result<u8> {
             Ok(0)
         }
         Command::Hook(args) => {
-            match args.target {
-                HookTarget::Claude | HookTarget::Cursor => {}
-            }
-            print!("{}", run_stdin_hook()?.render());
+            print!("{}", run_stdin_hook()?.render_for(args.target));
             Ok(0)
         }
         Command::Init { force } => cmd_init(env.root, *force),
         Command::Baseline(args) => cmd_baseline(env, &args.action),
         Command::Check {
             tier,
+            deep,
             coverage,
             map_out,
-        } => cmd_check(env, *tier, coverage.as_deref(), map_out.as_deref()),
-        Command::Plan { top, coverage } => cmd_plan(env, *top, coverage.as_deref()),
+        } => cmd_check(env, (*tier, *deep), coverage.as_deref(), map_out.as_deref()),
+        Command::Plan {
+            top,
+            grouped,
+            coverage,
+        } => cmd_plan(env, *top, *grouped, coverage.as_deref()),
         Command::Map { out, proposal } => cmd_map(env, out, proposal.as_deref()),
+        Command::Fix { .. } => cmd_fix(env),
+        Command::Test { dry_run, test_cmd } => cmd_smart_test(env, *dry_run, test_cmd.as_deref()),
+        Command::Dossier { .. }
+        | Command::Reuse { .. }
+        | Command::Verify { .. }
+        | Command::Mcp
+        | Command::Score { .. } => dispatch_extended(env),
         _ => dispatch_blade(env),
+    }
+}
+
+fn dispatch_extended(env: &CliEnv<'_>) -> Result<u8> {
+    match &env.cli.command {
+        Command::Dossier { .. } => cmd_dossier(env),
+        Command::Reuse { .. } => cmd_reuse(env),
+        Command::Verify { .. } => cmd_verify(env),
+        Command::Mcp => cmd_mcp(env),
+        Command::Score { .. } => cmd_score(env),
+        _ => Ok(0),
     }
 }
 
 fn cmd_check(
     env: &CliEnv<'_>,
-    tier: CheckTier,
+    (tier, deep): (CheckTier, bool),
     coverage: Option<&Path>,
     map_out: Option<&Path>,
 ) -> Result<u8> {
@@ -61,6 +87,12 @@ fn cmd_check(
     let ctx = load_context(env.cli, env.root)?;
     let req = suite_request(env, coverage, true);
     let mut suite = run_static_suite(&ctx, &req)?;
+    if deep {
+        let deep_out = crate::deep::run_deep_linters(env.root, ctx.changed.as_ref());
+        suite.findings.extend(deep_out.findings);
+        suite.notes.extend(deep_out.notes);
+        sort_findings(&mut suite.findings);
+    }
     if tier == CheckTier::Full {
         run_tier_full(&ctx, env, (coverage, map_out), &mut suite)?;
     }
@@ -121,19 +153,21 @@ fn run_tier_full(
     Ok(())
 }
 
-fn cmd_plan(env: &CliEnv<'_>, top: usize, coverage: Option<&Path>) -> Result<u8> {
+fn cmd_plan(env: &CliEnv<'_>, top: usize, grouped: bool, coverage: Option<&Path>) -> Result<u8> {
     let started = Instant::now();
     let ctx = load_context(env.cli, env.root)?;
-    let req = suite_request(env, coverage, true);
-    let mut suite = run_static_suite(&ctx, &req)?;
-    let (active, baselined) = match Baseline::load(env.root)? {
-        Some(b) => b.filter_regressions(&suite.findings),
-        None => (suite.findings, 0),
-    };
-    if baselined > 0 {
-        suite.notes.push(format!(
-            "{baselined} finding(s) suppressed by {BASELINE_FILE}"
-        ));
+    let (mut suite, active) = load_active_plan_suite(env, &ctx, coverage)?;
+    if grouped {
+        let orders = synthesize_work_orders(&WorkOrderInput {
+            model: &ctx.model,
+            graph: &ctx.graph,
+            findings: &active,
+            metrics: &suite.metrics,
+            churn_counts: &suite.churn_counts,
+            top,
+        });
+        print!("{}", render_work_orders(&orders, env.format)?);
+        return Ok(0);
     }
     let actionable: Vec<Finding> = active
         .into_iter()
@@ -158,6 +192,25 @@ fn cmd_plan(env: &CliEnv<'_>, top: usize, coverage: Option<&Path>) -> Result<u8>
         force_exit_zero: true,
         started,
     })
+}
+
+fn load_active_plan_suite(
+    env: &CliEnv<'_>,
+    ctx: &AnalysisContext,
+    coverage: Option<&Path>,
+) -> Result<(StaticSuiteResult, Vec<Finding>)> {
+    let req = suite_request(env, coverage, true);
+    let mut suite = run_static_suite(ctx, &req)?;
+    let (active, baselined) = match Baseline::load(env.root)? {
+        Some(b) => b.filter_regressions(&suite.findings),
+        None => (std::mem::take(&mut suite.findings), 0),
+    };
+    if baselined > 0 {
+        suite.notes.push(format!(
+            "{baselined} finding(s) suppressed by {BASELINE_FILE}"
+        ));
+    }
+    Ok((suite, active))
 }
 
 fn cmd_map(env: &CliEnv<'_>, out: &Path, proposal: Option<&Path>) -> Result<u8> {
@@ -222,7 +275,7 @@ fn suite_request<'a>(
     use_changed_scope: bool,
 ) -> SuiteRequest<'a> {
     SuiteRequest {
-        cli: env.cli,
+        scope: &env.scope,
         root: env.root,
         coverage_override,
         known_cli_flags: env.flags,
@@ -267,7 +320,7 @@ fn cmd_baseline(env: &CliEnv<'_>, action: &BaselineAction) -> Result<u8> {
             eprintln!(
                 "updated {} ({} entries)",
                 env.root.join(BASELINE_FILE).display(),
-                b.entries.len()
+                b.entry_count()
             );
             Ok(0)
         }
@@ -280,8 +333,8 @@ fn cmd_baseline(env: &CliEnv<'_>, action: &BaselineAction) -> Result<u8> {
             eprintln!(
                 "pruned {} ({} -> {} entries)",
                 env.root.join(BASELINE_FILE).display(),
-                existing.entries.len(),
-                pruned.entries.len()
+                existing.entry_count(),
+                pruned.entry_count()
             );
             Ok(0)
         }

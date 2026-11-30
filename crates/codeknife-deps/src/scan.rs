@@ -6,7 +6,7 @@ use codeknife_core::finding::{Blade, Finding, Severity, Span};
 use codeknife_core::model::{CodeModel, Language};
 
 use crate::builtins::{is_builtin_node_pkg, is_builtin_python_pkg, python_aliases};
-use crate::manifests::{DeclaredDep, ManifestInventory};
+use crate::manifests::{DeclaredDep, ManifestInventory, normalize_js_pkg};
 use crate::registry::{RegistryVerdict, check_package_slopsquat};
 use crate::{DepsOptions, DepsResult};
 
@@ -305,7 +305,7 @@ impl<'a> DepsScanner<'a> {
                             && d.name.replace('-', "_").to_ascii_lowercase() == pkg
                     })
             }
-            1 => is_builtin_node_pkg(pkg),
+            1 => is_builtin_node_pkg(pkg) || self.inv.js_workspace_pkgs.contains(pkg),
             2 => is_builtin_python_pkg(pkg) || self.inv.python_packages.contains(pkg),
             3 => self.is_known_go_pkg(pkg),
             _ => false,
@@ -338,7 +338,12 @@ fn lang_group(lang: Language) -> u8 {
 
 fn normalize_pkg_name(raw: &str, lang: Language) -> String {
     match lang {
-        Language::Rust => raw.replace('-', "_").to_ascii_lowercase(),
+        Language::Rust => raw
+            .split("::")
+            .next()
+            .unwrap_or(raw)
+            .replace('-', "_")
+            .to_ascii_lowercase(),
         Language::TypeScript | Language::JavaScript => normalize_js_pkg(raw),
         Language::Python => raw
             .split('.')
@@ -348,21 +353,4 @@ fn normalize_pkg_name(raw: &str, lang: Language) -> String {
             .to_ascii_lowercase(),
         Language::Go => raw.to_ascii_lowercase(),
     }
-}
-
-fn normalize_js_pkg(raw: &str) -> String {
-    if raw.starts_with('@') {
-        let mut parts = raw.splitn(3, '/');
-        if let (Some(scope), Some(name)) = (parts.next(), parts.next()) {
-            return format!("{scope}/{name}")
-                .replace('-', "_")
-                .to_ascii_lowercase();
-        }
-        return raw.replace('-', "_").to_ascii_lowercase();
-    }
-    raw.split('/')
-        .next()
-        .unwrap_or(raw)
-        .replace('-', "_")
-        .to_ascii_lowercase()
 }

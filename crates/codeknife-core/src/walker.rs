@@ -93,7 +93,12 @@ fn process_walk_entry(entry: DirEntry, root: &Path, excludes: &GlobSet) -> Optio
         .ok()?
         .to_string_lossy()
         .replace('\\', "/");
-    if excludes.is_match(&rel_str) || rel_str.ends_with(".d.ts") || rel_str.ends_with(".min.js") {
+    if excludes.is_match(&rel_str)
+        || rel_str.ends_with(".d.ts")
+        || rel_str.ends_with(".d.mts")
+        || rel_str.ends_with(".d.cts")
+        || rel_str.ends_with(".min.js")
+    {
         return None;
     }
     let language = detect_language(&abs)?;

@@ -1,5 +1,6 @@
 //! Anti-tamper loosening detection and R6 suppression expiry verification.
 
+mod config_diff;
 mod suppressions;
 
 use std::collections::{BTreeSet, HashMap};
@@ -9,11 +10,12 @@ use anyhow::Result;
 use chrono::{Local, NaiveDate};
 
 use crate::baseline::{BASELINE_FILE, Baseline};
-use crate::config::{ARCH_FILE, CONFIG_FILE, Config, Thresholds};
+use crate::config::Config;
 use crate::finding::Finding;
 use crate::git::GitContext;
 use crate::model::CodeModel;
 
+use self::config_diff::{GuardTarget, check_arch_loosenings, check_config_loosenings};
 pub use self::suppressions::{SuppressionSpec, check_suppression_line, parse_until_date};
 
 /// Scope options controlling base revision and changed-file filtering for guard checks.
@@ -69,6 +71,7 @@ fn run_git_guard(
     check_arch_loosenings(target, loosenings)?;
     let ctx = SuppressionCtx {
         model,
+        root: target.root,
         cfg: target.cfg,
         git: target.git,
         rev: target.rev,
@@ -112,110 +115,19 @@ fn scan_unversioned_suppressions(
     }
 }
 
-struct GuardTarget<'a> {
-    root: &'a Path,
-    git: &'a GitContext,
-    rev: &'a str,
-    cfg: &'a Config,
-}
-
-fn check_config_loosenings(t: &GuardTarget<'_>, loosenings: &mut Vec<String>) -> Result<()> {
-    let Some(old_raw) = t.git.read_file_at_rev(t.rev, CONFIG_FILE)? else {
-        return Ok(());
-    };
-    let Ok(old_cfg) = Config::parse_toml(&old_raw) else {
-        return Ok(());
-    };
-    check_threshold_raises(&old_cfg.thresholds, &t.cfg.thresholds, loosenings);
-    check_exclude_and_policy_loosenings(t, &old_cfg, loosenings);
-    Ok(())
-}
-
-fn check_threshold_raises(old_t: &Thresholds, new_t: &Thresholds, out: &mut Vec<String>) {
-    let pairs = [
-        ("max_file_lines", old_t.max_file_lines, new_t.max_file_lines),
-        (
-            "warn_file_lines",
-            old_t.warn_file_lines,
-            new_t.warn_file_lines,
-        ),
-        ("max_fn_lines", old_t.max_fn_lines, new_t.max_fn_lines),
-        (
-            "max_cognitive_complexity",
-            old_t.max_cognitive_complexity,
-            new_t.max_cognitive_complexity,
-        ),
-        ("max_params", old_t.max_params, new_t.max_params),
-        ("max_nesting", old_t.max_nesting, new_t.max_nesting),
-    ];
-    for (name, old_v, new_v) in pairs {
-        if new_v > old_v {
-            out.push(format!(
-                "{CONFIG_FILE}: `{name}` raised from {old_v} to {new_v}"
-            ));
-        }
-    }
-    if new_t.max_crap > old_t.max_crap {
-        out.push(format!(
-            "{CONFIG_FILE}: `max_crap` raised from {:.1} to {:.1}",
-            old_t.max_crap, new_t.max_crap
-        ));
-    }
-}
-
-fn check_exclude_and_policy_loosenings(
-    t: &GuardTarget<'_>,
-    old_cfg: &Config,
-    loosenings: &mut Vec<String>,
-) {
-    for pat in &t.cfg.exclude {
-        if !old_cfg.exclude.contains(pat) {
-            loosenings.push(format!("{CONFIG_FILE}: added exclude pattern `{pat}`"));
-        }
-    }
-    if !t.root.join(CONFIG_FILE).exists() {
-        loosenings.push(format!("{CONFIG_FILE}: deleted"));
-    }
-    for removed in &old_cfg.suppressions.always_block {
-        if !t.cfg.suppressions.always_block.contains(removed) {
-            loosenings.push(format!(
-                "{CONFIG_FILE}: removed `{removed}` from suppressions.always_block"
-            ));
-        }
-    }
-}
-
 fn check_baseline_loosenings(t: &GuardTarget<'_>, loosenings: &mut Vec<String>) -> Result<()> {
-    let old_b = match t.git.read_file_at_rev(t.rev, BASELINE_FILE)? {
+    let old_b = match t.git.read_file_in_scope(t.root, t.rev, BASELINE_FILE)? {
         Some(raw) => Baseline::parse(&raw).unwrap_or_default(),
         None => return Ok(()),
     };
     let new_b = Baseline::load(t.root)?.unwrap_or_default();
-    for (key, new_val) in &new_b.entries {
-        match old_b.entries.get(key) {
-            None => loosenings.push(format!(
-                "{BASELINE_FILE}: added new entry `{} {} {}` ({new_val})",
-                key.rule, key.file, key.symbol
-            )),
-            Some(old_val) if new_val > old_val => loosenings.push(format!(
-                "{BASELINE_FILE}: grew `{} {} {}` from {old_val} to {new_val}",
-                key.rule, key.file, key.symbol
-            )),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn check_arch_loosenings(t: &GuardTarget<'_>, loosenings: &mut Vec<String>) -> Result<()> {
-    if t.git.read_file_at_rev(t.rev, ARCH_FILE)?.is_some() && !t.root.join(ARCH_FILE).exists() {
-        loosenings.push(format!("{ARCH_FILE}: layer specification deleted"));
-    }
+    loosenings.extend(old_b.diff_loosenings(&new_b));
     Ok(())
 }
 
 struct SuppressionCtx<'a> {
     model: &'a CodeModel,
+    root: &'a Path,
     cfg: &'a Config,
     git: &'a GitContext,
     rev: &'a str,
@@ -234,7 +146,7 @@ impl SuppressionCtx<'_> {
             {
                 continue;
             }
-            let old_text = load_old_file(&mut cache, self.git, self.rev, &file.path)?;
+            let old_text = load_old_file(&mut cache, (self.git, self.root, self.rev), &file.path)?;
             self.scan_file_suppressions(file, &old_text, loosenings, findings);
         }
         Ok(())
@@ -275,14 +187,13 @@ impl SuppressionCtx<'_> {
 
 fn load_old_file(
     cache: &mut HashMap<String, String>,
-    git: &GitContext,
-    rev: &str,
+    (git, root, rev): (&GitContext, &Path, &str),
     path: &str,
 ) -> Result<String> {
     if let Some(cached) = cache.get(path) {
         return Ok(cached.clone());
     }
-    let txt = git.read_file_at_rev(rev, path)?.unwrap_or_default();
+    let txt = git.read_file_in_scope(root, rev, path)?.unwrap_or_default();
     cache.insert(path.to_string(), txt.clone());
     Ok(txt)
 }
@@ -337,5 +248,49 @@ mod tests {
         })
         .unwrap();
         assert_eq!(f2.rule, "CK_GUARD_ALWAYS_BLOCK_SUPPRESSION");
+
+        // Non-ASCII chars after until: must not panic and missing reason must fail
+        assert_eq!(
+            parse_until_date("// noqa until: 2026-12-15 日本語"),
+            NaiveDate::from_ymd_opt(2026, 12, 15)
+        );
+        assert_eq!(parse_until_date("// noqa until: 日本語"), None);
+
+        let no_reason = Suppression {
+            file: FileId(0),
+            line: 8,
+            marker: "eslint-disable".into(),
+            full_line: "// eslint-disable-next-line until: 2026-12-15".into(),
+            kind: SuppressionKind::Style,
+            enclosing_symbol: None,
+        };
+        let f3 = check_suppression_line(&SuppressionSpec {
+            file: "a.ts",
+            sup: &no_reason,
+            cfg: &cfg,
+            today,
+            is_new: true,
+        })
+        .unwrap();
+        assert_eq!(f3.rule, "CK_GUARD_SUPPRESSION_NO_REASON");
+    }
+
+    #[test]
+    fn detects_disabled_blade_and_removed_arch_rule() {
+        let old_cfg = Config::default();
+        let mut new_cfg = Config::default();
+        new_cfg.blades.sec = false;
+        let mut out = Vec::new();
+        config_diff::check_blade_and_strict_loosenings(&old_cfg, &new_cfg, &mut out);
+        assert!(out.iter().any(|l| l.contains("blades.sec")));
+
+        let old_arch = crate::config::ArchConfig::parse_toml(
+            "[[deny]]\nfrom = \"domain/**\"\nto = \"infra/**\"\n",
+        )
+        .unwrap();
+        let new_arch = crate::config::ArchConfig::default();
+        let mut arch_out = Vec::new();
+        config_diff::diff_arch_rules(&old_arch, &new_arch, &mut arch_out);
+        assert!(arch_out.iter().any(|l| l.contains("[[deny]]")));
     }
 }

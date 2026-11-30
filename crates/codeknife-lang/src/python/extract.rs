@@ -7,8 +7,8 @@ use tree_sitter::Node;
 
 use crate::common::FnRange;
 use crate::shared_extract::{
-    ExtractedAcc, RefDialect, RefSink, TestBodyRequest, analyze_test_body, collect_refs_and_fields,
-    detect_wrapper, populate_fn_body,
+    ExtractedAcc, RefDialect, RefSink, TestBodyRequest, analyze_test_body,
+    body_mutates_receiver_field, collect_refs_and_fields, detect_wrapper, populate_fn_body,
 };
 use crate::types::{ExtractedImport, ExtractedItem};
 
@@ -61,15 +61,8 @@ impl PyExtractor<'_> {
         };
         let t = txt.trim();
         if let Some(rest) = t.strip_prefix("from ") {
-            if let Some((mod_path, _)) = rest.split_once(" import ") {
-                let raw = mod_path.trim().to_string();
-                let root_pkg = raw.trim_start_matches('.').split('.').next().unwrap_or("");
-                let is_external = !raw.starts_with('.') && !is_python_stdlib(root_pkg);
-                self.acc.imports.push(ExtractedImport {
-                    raw_path: raw,
-                    line,
-                    is_external,
-                });
+            if let Some((mod_path, names_part)) = rest.split_once(" import ") {
+                self.push_py_from_import(mod_path.trim(), names_part.trim(), line);
             }
         } else if let Some(rest) = t.strip_prefix("import ") {
             for part in rest.split(',') {
@@ -87,6 +80,30 @@ impl PyExtractor<'_> {
         }
     }
 
+    fn push_py_from_import(&mut self, mod_path: &str, names_part: &str, line: usize) {
+        if !mod_path.is_empty() && mod_path.chars().all(|c| c == '.') {
+            for sym in parse_py_import_names(names_part) {
+                self.acc.imports.push(ExtractedImport {
+                    raw_path: format!("{mod_path}{sym}"),
+                    line,
+                    is_external: false,
+                });
+            }
+            return;
+        }
+        let root_pkg = mod_path
+            .trim_start_matches('.')
+            .split('.')
+            .next()
+            .unwrap_or("");
+        let is_external = !mod_path.starts_with('.') && !is_python_stdlib(root_pkg);
+        self.acc.imports.push(ExtractedImport {
+            raw_path: mod_path.to_string(),
+            line,
+            is_external,
+        });
+    }
+
     fn extract_class(&mut self, node: Node<'_>) {
         let Some(name) = field_text(node, "name", self.src) else {
             return;
@@ -96,7 +113,7 @@ impl PyExtractor<'_> {
         if let Some(body) = node.child_by_field_name("body") {
             let prev_len = self.acc.items.len();
             self.visit_block(body, Some(&name));
-            self.collect_class_fields(node, &name, prev_len, &mut fields);
+            fields = self.collect_class_fields((body, node), &name, prev_len);
         }
         self.acc.items.push(
             ExtractedItem::decl(ItemKind::Class, name, vis, node)
@@ -107,27 +124,38 @@ impl PyExtractor<'_> {
 
     fn collect_class_fields(
         &mut self,
-        node: Node<'_>,
+        (body, class_node): (Node<'_>, Node<'_>),
         owner: &str,
         prev_len: usize,
-        fields: &mut Vec<String>,
-    ) {
+    ) -> Vec<String> {
         let mut fset = HashSet::new();
-        for it in &self.acc.items[prev_len..] {
-            for af in &it.accessed_fields {
-                if fset.insert(af.clone()) {
-                    fields.push(af.clone());
-                }
+        let mut fields = Vec::new();
+        for (fname, attr_node) in typed_class_attrs(body, self.src) {
+            if fset.insert(fname.clone()) {
+                fields.push(fname.clone());
+                self.push_py_field(attr_node, owner, fname);
             }
         }
-        for fname in fields.iter() {
-            let fvis = py_visibility(fname, false);
-            self.acc.items.push(
-                ExtractedItem::decl(ItemKind::Field, fname.clone(), fvis, node)
-                    .with_owner(Some(owner))
-                    .with_test(self.is_test_file),
-            );
+        let accessed: Vec<String> = self.acc.items[prev_len..]
+            .iter()
+            .flat_map(|it| it.accessed_fields.iter().cloned())
+            .collect();
+        for af in accessed {
+            if fset.insert(af.clone()) {
+                fields.push(af.clone());
+                self.push_py_field(class_node, owner, af);
+            }
         }
+        fields
+    }
+
+    fn push_py_field(&mut self, node: Node<'_>, owner: &str, fname: String) {
+        let fvis = py_visibility(&fname, false);
+        self.acc.items.push(
+            ExtractedItem::decl(ItemKind::Field, fname, fvis, node)
+                .with_owner(Some(owner))
+                .with_test(self.is_test_file),
+        );
     }
 
     fn extract_fn(&mut self, node: Node<'_>, owner_class: Option<&str>, async_hint: bool) {
@@ -172,6 +200,9 @@ impl PyExtractor<'_> {
         };
         collect_refs_and_fields(&PY_DIALECT, body, &mut sink);
         item.wrapper_target = detect_wrapper(body, self.src, owner_class, "self.");
+        if owner_class.is_some() {
+            item.is_mutating_method = body_mutates_receiver_field(body, self.src, "self.");
+        }
         if is_test_fn {
             self.acc.tests.push(analyze_test_body(TestBodyRequest {
                 node: body,
@@ -182,6 +213,47 @@ impl PyExtractor<'_> {
             }));
         }
     }
+}
+
+fn typed_class_attrs<'a>(body: Node<'a>, src: &[u8]) -> Vec<(String, Node<'a>)> {
+    let mut out = Vec::new();
+    let mut cursor = body.walk();
+    for stmt in body.named_children(&mut cursor) {
+        let assign = if stmt.kind() == "expression_statement" {
+            stmt.named_child(0)
+        } else {
+            Some(stmt)
+        };
+        let Some(a) = assign.filter(|n| n.kind() == "assignment") else {
+            continue;
+        };
+        if a.child_by_field_name("type").is_none() {
+            continue;
+        }
+        if let Some(lhs) = a
+            .child_by_field_name("left")
+            .filter(|n| n.kind() == "identifier")
+            && let Ok(fname) = lhs.utf8_text(src)
+        {
+            out.push((fname.to_string(), a));
+        }
+    }
+    out
+}
+
+fn parse_py_import_names(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let no_comment = line.split('#').next().unwrap_or("");
+        let clean = no_comment.replace(['(', ')'], " ");
+        for part in clean.split(',') {
+            let name = part.split(" as ").next().unwrap_or("").trim();
+            if !name.is_empty() && name != "*" {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn py_fn_kind(is_test_fn: bool, owner_class: Option<&str>) -> ItemKind {

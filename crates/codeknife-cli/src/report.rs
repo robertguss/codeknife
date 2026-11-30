@@ -11,10 +11,11 @@ use codeknife_core::model::CodeModel;
 use codeknife_format::{OutputFormat, ResolvedFormat, render};
 
 use crate::cli::{Cli, FormatArg};
-use crate::context::AnalysisContext;
+use crate::context::{AnalysisContext, RunScope};
 
 pub(crate) struct CliEnv<'a> {
     pub cli: &'a Cli,
+    pub scope: RunScope,
     pub root: &'a Path,
     pub format: ResolvedFormat,
     pub flags: &'a BTreeSet<String>,
@@ -57,7 +58,16 @@ pub(crate) fn blade_report(
     })
 }
 
-pub(crate) fn emit_report(mut p: ReportParams<'_>) -> Result<u8> {
+pub(crate) fn emit_report(p: ReportParams<'_>) -> Result<u8> {
+    let format = p.format;
+    let max_items = p.max_items;
+    let report = assemble_run_report(p)?;
+    let passed = report.passed;
+    println!("{}", render(&report, format, max_items));
+    Ok(u8::from(!passed))
+}
+
+pub(crate) fn assemble_run_report(mut p: ReportParams<'_>) -> Result<RunReport> {
     let (findings, baselined_count) = if p.ignore_baseline {
         (p.raw_findings, 0)
     } else {
@@ -91,8 +101,7 @@ pub(crate) fn emit_report(mut p: ReportParams<'_>) -> Result<u8> {
         ..Default::default()
     };
     report.tally();
-    println!("{}", render(&report, p.format, p.max_items));
-    Ok(u8::from(!passed))
+    Ok(report)
 }
 
 pub(crate) fn resolve_output_path(root: &Path, out: &Path) -> PathBuf {
@@ -110,6 +119,7 @@ pub(crate) fn map_format(f: FormatArg) -> OutputFormat {
         FormatArg::Agent => OutputFormat::Agent,
         FormatArg::Json => OutputFormat::Json,
         FormatArg::Sarif => OutputFormat::Sarif,
+        FormatArg::Markdown => OutputFormat::Markdown,
     }
 }
 

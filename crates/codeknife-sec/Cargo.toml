@@ -10,8 +10,7 @@ description = "CodeKnife component: codeknife-sec"
 anyhow.workspace = true
 codeknife-core.workspace = true
 codeknife-lang.workspace = true
-rayon.workspace = true
-regex.workspace = true
+ignore.workspace = true
 tree-sitter.workspace = true
 
 [dev-dependencies]

@@ -1,14 +1,18 @@
 //! AST extraction helpers for TypeScript and JavaScript modules, classes, functions, and tests.
 
+use std::path::Path;
+
 use codeknife_core::model::{ItemKind, Language, ParamInfo, Visibility};
 use tree_sitter::Node;
 
 use crate::common::{FnRange, compute_complexity};
 use crate::shared_extract::{
-    ExtractedAcc, RefDialect, RefSink, TestBodyRequest, analyze_test_body, collect_refs_and_fields,
-    detect_wrapper, populate_fn_body,
+    ExtractedAcc, RefDialect, RefSink, TestBodyRequest, analyze_test_body,
+    body_mutates_receiver_field, collect_refs_and_fields, detect_wrapper, populate_fn_body,
 };
-use crate::types::{ExtractedImport, ExtractedItem};
+use crate::types::{ExtractedImport, ExtractedItem, PackageRoot};
+
+use super::tsconfig::resolve_ts_alias;
 
 const TS_DIALECT: RefDialect<'_> = RefDialect {
     call_kind: "call_expression",
@@ -19,6 +23,8 @@ const TS_DIALECT: RefDialect<'_> = RefDialect {
 };
 
 pub struct TsExtractor<'a> {
+    pub root: &'a Path,
+    pub package: Option<&'a PackageRoot>,
     pub src: &'a [u8],
     pub lang: Language,
     pub is_test_file: bool,
@@ -30,10 +36,15 @@ impl TsExtractor<'_> {
         let mut cursor = root.walk();
         for node in root.named_children(&mut cursor) {
             match node.kind() {
-                "export_statement" => match node.child_by_field_name("declaration") {
-                    Some(decl) => self.handle_decl(decl, true),
-                    None => self.visit_top_level(node, true),
-                },
+                "export_statement" => {
+                    if node.child_by_field_name("source").is_some() {
+                        self.extract_import(node);
+                    }
+                    match node.child_by_field_name("declaration") {
+                        Some(decl) => self.handle_decl(decl, true),
+                        None => self.visit_top_level(node, true),
+                    }
+                }
                 "import_statement" => self.extract_import(node),
                 _ => self.handle_decl(node, exported),
             }
@@ -63,13 +74,26 @@ impl TsExtractor<'_> {
             && let Ok(raw) = src_node.utf8_text(self.src)
         {
             let spec = raw.trim_matches(|c| c == '\'' || c == '"').to_string();
-            let is_external = !spec.starts_with('.') && !spec.starts_with("@/");
-            self.acc.imports.push(ExtractedImport {
-                raw_path: spec,
-                line: node.start_position().row + 1,
-                is_external,
-            });
+            self.push_ts_import(spec, node.start_position().row + 1);
         }
+    }
+
+    fn push_ts_import(&mut self, spec: String, line: usize) {
+        if let Some(resolved) = resolve_ts_alias(self.root, self.package, &spec) {
+            self.acc.imports.push(ExtractedImport {
+                raw_path: resolved,
+                line,
+                is_external: false,
+            });
+            return;
+        }
+        let is_external =
+            !spec.starts_with('.') && !spec.starts_with("@/") && !spec.starts_with("~/");
+        self.acc.imports.push(ExtractedImport {
+            raw_path: spec,
+            line,
+            is_external,
+        });
     }
 
     fn extract_class(&mut self, node: Node<'_>, vis: Visibility) {
@@ -80,6 +104,15 @@ impl TsExtractor<'_> {
         if let Some(body) = node.child_by_field_name("body") {
             self.extract_class_members(body, &name, &mut fields);
         }
+        super::implements::extract_implements_refs(
+            node,
+            &name,
+            &mut super::implements::ImplementsCtx {
+                src: self.src,
+                acc: self.acc,
+                is_test_file: self.is_test_file,
+            },
+        );
         self.acc.items.push(
             ExtractedItem::decl(ItemKind::Class, name, vis, node)
                 .with_fields(fields)
@@ -93,16 +126,20 @@ impl TsExtractor<'_> {
             match member.kind() {
                 "public_field_definition" | "field_definition" | "property_signature" => {
                     if let Some(fnm) = field_text(member, "name", self.src) {
+                        let mvis = ts_member_visibility(member, &fnm, self.src);
                         fields.push(fnm.clone());
                         self.acc.items.push(
-                            ExtractedItem::decl(ItemKind::Field, fnm, Visibility::Public, member)
+                            ExtractedItem::decl(ItemKind::Field, fnm, mvis, member)
                                 .with_owner(Some(owner))
                                 .with_test(self.is_test_file),
                         );
                     }
                 }
                 "method_definition" => {
-                    self.extract_function(member, Some(owner), Visibility::Public)
+                    if let Some(mname) = field_text(member, "name", self.src) {
+                        let mvis = ts_member_visibility(member, &mname, self.src);
+                        self.extract_fn_parts(member, mname, Some(owner), mvis);
+                    }
                 }
                 _ => {}
             }
@@ -179,16 +216,7 @@ impl TsExtractor<'_> {
             .is_ok_and(|t| t.trim_start().starts_with("async "));
         item.params = extract_ts_params(node, self.src);
         if let Some(body) = node.child_by_field_name("body") {
-            populate_fn_body(&mut item, body, self.src);
-            let mut sink = RefSink {
-                src: self.src,
-                item_idx,
-                in_test: self.is_test_file,
-                accessed_fields: &mut item.accessed_fields,
-                refs: &mut self.acc.references,
-            };
-            collect_refs_and_fields(&TS_DIALECT, body, &mut sink);
-            item.wrapper_target = detect_wrapper(body, self.src, owner, "this.");
+            self.populate_ts_fn_body(body, &mut item, item_idx, owner);
         }
         self.acc.fn_ranges.push(FnRange {
             start_line: item.start_line,
@@ -196,6 +224,28 @@ impl TsExtractor<'_> {
             name,
         });
         self.acc.items.push(item);
+    }
+
+    fn populate_ts_fn_body(
+        &mut self,
+        body: Node<'_>,
+        item: &mut ExtractedItem,
+        item_idx: usize,
+        owner: Option<&str>,
+    ) {
+        populate_fn_body(item, body, self.src);
+        let mut sink = RefSink {
+            src: self.src,
+            item_idx,
+            in_test: self.is_test_file,
+            accessed_fields: &mut item.accessed_fields,
+            refs: &mut self.acc.references,
+        };
+        collect_refs_and_fields(&TS_DIALECT, body, &mut sink);
+        item.wrapper_target = detect_wrapper(body, self.src, owner, "this.");
+        if owner.is_some() {
+            item.is_mutating_method = body_mutates_receiver_field(body, self.src, "this.");
+        }
     }
 
     fn scan_calls_for_tests_and_requires(&mut self, node: Node<'_>) {
@@ -237,12 +287,7 @@ impl TsExtractor<'_> {
             && let Ok(arg_txt) = first.utf8_text(self.src)
         {
             let spec = arg_txt.trim_matches(|c| c == '\'' || c == '"').to_string();
-            let is_external = !spec.starts_with('.') && !spec.starts_with("@/");
-            self.acc.imports.push(ExtractedImport {
-                raw_path: spec,
-                line: cur.start_position().row + 1,
-                is_external,
-            });
+            self.push_ts_import(spec, cur.start_position().row + 1);
         }
     }
 
@@ -280,6 +325,21 @@ impl TsExtractor<'_> {
         );
         true
     }
+}
+
+fn ts_member_visibility(member: Node<'_>, name: &str, src: &[u8]) -> Visibility {
+    if name.starts_with('#') {
+        return Visibility::Private;
+    }
+    let mut cursor = member.walk();
+    for ch in member.children(&mut cursor) {
+        if ch.kind() == "accessibility_modifier"
+            && matches!(ch.utf8_text(src), Ok("private" | "protected"))
+        {
+            return Visibility::Private;
+        }
+    }
+    Visibility::Public
 }
 
 fn field_text(node: Node<'_>, field: &str, src: &[u8]) -> Option<String> {

@@ -93,6 +93,20 @@ impl ModuleTree {
     }
 
     #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn iter_modules(&self) -> impl Iterator<Item = &TreeNode> {
+        self.nodes.iter().skip(1)
+    }
+
+    #[must_use]
     pub fn get(&self, id: NodeId) -> Option<&TreeNode> {
         self.nodes.get(id.0 as usize)
     }

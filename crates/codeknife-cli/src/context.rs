@@ -9,9 +9,28 @@ use codeknife_core::finding::Finding;
 use codeknife_core::git::{ChangedFile, GitContext};
 use codeknife_core::graph::Graph;
 use codeknife_core::model::CodeModel;
-use codeknife_lang::build_code_model;
+use codeknife_lang::build_code_model_with_cache;
 
 use crate::cli::Cli;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RunScope {
+    pub strict: bool,
+    pub no_cache: bool,
+    pub changed: bool,
+    pub since: Option<String>,
+}
+
+impl RunScope {
+    pub fn from_cli(cli: &Cli) -> Self {
+        Self {
+            strict: cli.strict,
+            no_cache: cli.no_cache,
+            changed: cli.changed,
+            since: cli.since.clone(),
+        }
+    }
+}
 
 pub(crate) struct AnalysisContext {
     pub cfg: Config,
@@ -23,12 +42,16 @@ pub(crate) struct AnalysisContext {
 }
 
 pub(crate) fn load_context(cli: &Cli, root: &Path) -> Result<AnalysisContext> {
-    let cfg = Config::load(root, cli.strict)?;
+    load_context_scoped(&RunScope::from_cli(cli), root)
+}
+
+pub(crate) fn load_context_scoped(scope: &RunScope, root: &Path) -> Result<AnalysisContext> {
+    let cfg = Config::load(root, scope.strict)?;
     let arch = ArchConfig::load(root)?;
-    let model = build_code_model(root, &cfg)?;
+    let model = build_code_model_with_cache(root, &cfg, !scope.no_cache)?;
     let graph = Graph::build(&model);
-    let (changed, changed_map) = if cli.changed {
-        let (set, map) = discover_changed(root, cli.since.as_deref())?;
+    let (changed, changed_map) = if scope.changed {
+        let (set, map) = discover_changed(root, scope.since.as_deref())?;
         (Some(set), Some(map))
     } else {
         (None, None)
@@ -58,6 +81,23 @@ fn discover_changed(
         BTreeMap::new()
     };
     Ok((set, map))
+}
+
+pub(crate) fn resolve_changed_or_all(
+    root: &Path,
+    scope: &RunScope,
+    ctx: &AnalysisContext,
+) -> Result<BTreeSet<String>> {
+    if let Some(ref set) = ctx.changed {
+        return Ok(set.clone());
+    }
+    if let Some(git) = GitContext::discover(root)? {
+        let cf = git.changed_files(scope.since.as_deref())?;
+        if !cf.is_empty() {
+            return Ok(cf.into_keys().collect());
+        }
+    }
+    Ok(ctx.model.files.iter().map(|f| f.path.clone()).collect())
 }
 
 pub(crate) fn sort_findings(findings: &mut [Finding]) {

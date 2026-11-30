@@ -6,6 +6,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use crate::cli::HookTarget;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookDecision {
     Allow,
@@ -13,18 +15,26 @@ pub enum HookDecision {
 }
 
 impl HookDecision {
-    /// Serializes the hook decision for stdout (`""` for Allow, JSON deny payload for Deny).
+    /// Serializes the hook decision for stdout (`""` for Allow, tool-specific JSON deny payload for Deny).
     #[must_use]
-    pub fn render(&self) -> String {
-        match self {
-            Self::Allow => String::new(),
-            Self::Deny(reason) => {
+    pub fn render_for(&self, target: HookTarget) -> String {
+        match (self, target) {
+            (Self::Allow, _) => String::new(),
+            (Self::Deny(reason), HookTarget::Claude) => {
                 let payload = json!({
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
                         "permissionDecision": "deny",
                         "permissionDecisionReason": reason,
                     }
+                });
+                format!("{payload}\n")
+            }
+            (Self::Deny(reason), HookTarget::Cursor) => {
+                let payload = json!({
+                    "permission": "deny",
+                    "user_message": reason,
+                    "agent_message": reason,
                 });
                 format!("{payload}\n")
             }
@@ -41,7 +51,7 @@ pub fn run_stdin_hook() -> Result<HookDecision> {
     classify_hook_event(&input)
 }
 
-/// Pure classifier over PreToolUse JSON payloads (also directly unit-tested).
+/// Pure classifier over Claude Code & Cursor PreToolUse JSON payloads.
 pub fn classify_hook_event(raw_json: &str) -> Result<HookDecision> {
     let val: Value = serde_json::from_str(raw_json).context("invalid hook JSON payload")?;
     let tool = val.get("tool_name").and_then(Value::as_str).unwrap_or("");
@@ -51,14 +61,28 @@ pub fn classify_hook_event(raw_json: &str) -> Result<HookDecision> {
         tool_input
             .and_then(|ti| ti.get(name))
             .and_then(Value::as_str)
+            .or_else(|| val.get(name).and_then(Value::as_str))
     };
 
     Ok(match tool {
-        "Bash" => classify_bash(field("command").unwrap_or("")),
-        "Write" | "Edit" | "MultiEdit" => classify_file_write(field("file_path").unwrap_or("")),
+        "Bash" | "Shell" => classify_bash(field("command").unwrap_or("")),
+        "Write" | "Edit" | "MultiEdit" | "StrReplace" => {
+            classify_file_write(field("file_path").or_else(|| field("path")).unwrap_or(""))
+        }
         "NotebookEdit" => classify_file_write(field("notebook_path").unwrap_or("")),
+        "" => classify_untagged_payload(&field),
         _ => HookDecision::Allow,
     })
+}
+
+fn classify_untagged_payload<'a>(field: &impl Fn(&str) -> Option<&'a str>) -> HookDecision {
+    if let Some(cmd) = field("command") {
+        return classify_bash(cmd);
+    }
+    if let Some(fp) = field("file_path").or_else(|| field("path")) {
+        return classify_file_write(fp);
+    }
+    HookDecision::Allow
 }
 
 fn classify_bash(cmd: &str) -> HookDecision {
@@ -99,11 +123,31 @@ fn check_hook_bypass(lower: &str, tokens: &[&str]) -> Option<HookDecision> {
 }
 
 fn is_config_tamper(lower: &str) -> bool {
-    let destructive = lower.contains("rm ") || lower.contains("mv ") || lower.contains("truncate ");
-    let target = lower.contains("codeknife.toml")
-        || lower.contains("codeknife.baseline")
-        || lower.contains("arch.toml");
-    destructive && target
+    let targets = ["codeknife.toml", "codeknife.baseline", "arch.toml"];
+    if !targets.iter().any(|t| lower.contains(t)) {
+        return false;
+    }
+    let mutators = [
+        "rm ",
+        "mv ",
+        "cp ",
+        "truncate ",
+        ">",
+        "tee ",
+        "sed ",
+        "perl ",
+        "awk ",
+        "python",
+        "node ",
+        "ruby ",
+        "git checkout",
+        "git restore",
+        "chmod ",
+        "ln ",
+        "dd ",
+        "unlink ",
+    ];
+    mutators.iter().any(|m| lower.contains(m))
 }
 
 fn classify_file_write(raw_path: &str) -> HookDecision {
@@ -131,7 +175,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hook_blocks_no_verify_and_protected_edits_while_allowing_normal_work() {
+    fn hook_blocks_no_verify_shell_tamper_and_renders_cursor_schema() {
         let bypass =
             r#"{"tool_name":"Bash","tool_input":{"command":"git commit --no-verify -m wip"}}"#;
         assert!(matches!(
@@ -139,7 +183,21 @@ mod tests {
             HookDecision::Deny(_)
         ));
 
-        let edit_cfg = r#"{"tool_name":"Edit","tool_input":{"file_path":"codeknife.baseline"}}"#;
+        let redir =
+            r#"{"tool_name":"Shell","command":"echo 'strictness = \"default\"' > codeknife.toml"}"#;
+        let redir_dec = classify_hook_event(redir).unwrap();
+        assert!(matches!(redir_dec, HookDecision::Deny(_)));
+        let rendered = redir_dec.render_for(HookTarget::Cursor);
+        assert!(rendered.contains(r#""permission":"deny""#));
+        assert!(rendered.contains("agent_message"));
+
+        let sed_tamper = r#"{"command":"sed -i 's/40/999/' codeknife.toml"}"#;
+        assert!(matches!(
+            classify_hook_event(sed_tamper).unwrap(),
+            HookDecision::Deny(_)
+        ));
+
+        let edit_cfg = r#"{"tool_name":"StrReplace","file_path":"codeknife.baseline"}"#;
         assert!(matches!(
             classify_hook_event(edit_cfg).unwrap(),
             HookDecision::Deny(_)

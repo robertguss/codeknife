@@ -174,7 +174,8 @@ impl BlastAnalyzer<'_> {
         hits: &mut BTreeSet<String>,
         spans: &mut Vec<RelatedSpan>,
     ) {
-        let Some(peers) = self.contracts_by_key.get(&(tok.kind, tok.token.clone())) else {
+        let norm_key = tok.token.trim().to_ascii_lowercase();
+        let Some(peers) = self.contracts_by_key.get(&(tok.kind, norm_key)) else {
             return;
         };
         if peers.len() <= 1 {
@@ -391,5 +392,46 @@ mod tests {
         assert!(cone.upstream_callers >= 2);
         assert!(!cone.tests.is_empty());
         assert!(cone.boundary_hits.iter().any(|h| h.contains("/api/orders")));
+    }
+
+    #[test]
+    fn matches_uppercase_env_var_contracts_across_languages() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("backend")).unwrap();
+        std::fs::create_dir_all(root.join("worker")).unwrap();
+
+        std::fs::write(
+            root.join("backend/config.py"),
+            "import os\ndef read_db_url():\n    return os.getenv(\"DATABASE_URL\")\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("worker/env.ts"),
+            "export function loadEnv(): string | undefined {\n    return process.env.DATABASE_URL;\n}\n",
+        )
+        .unwrap();
+
+        let cfg = Config::default();
+        let model = build_code_model(root, &cfg).unwrap();
+        let graph = Graph::build(&model);
+        let res = analyze(
+            &model,
+            &graph,
+            None,
+            &BlastOptions {
+                symbol: Some("read_db_url".into()),
+            },
+        )
+        .unwrap();
+
+        assert!(
+            res.findings.iter().any(|f| {
+                f.rule == "CK_BLAST_CONTRACT"
+                    && f.message.to_ascii_lowercase().contains("database_url")
+            }),
+            "expected CK_BLAST_CONTRACT for DATABASE_URL, got {:?}",
+            res.findings
+        );
     }
 }

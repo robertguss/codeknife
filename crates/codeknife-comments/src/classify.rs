@@ -63,6 +63,94 @@ fn strip_line_prefix(line: &str) -> &str {
     t
 }
 
+pub struct FileClassifyRequest<'a> {
+    pub comments: &'a [RawComment],
+    pub lang: Language,
+    pub path: &'a str,
+    pub cfg: &'a Config,
+    pub strip_pub_docs: bool,
+}
+
+/// Classifies every comment in a file and protects contiguous prose blocks as one unit.
+#[must_use]
+pub fn classify_file_comments(req: &FileClassifyRequest<'_>) -> Vec<ClassifiedComment> {
+    let mut classes: Vec<ClassifiedComment> = req
+        .comments
+        .iter()
+        .map(|comment| {
+            classify_comment(&ClassifyRequest {
+                comment,
+                lang: req.lang,
+                path: req.path,
+                cfg: req.cfg,
+                strip_pub_docs: req.strip_pub_docs,
+            })
+        })
+        .collect();
+    protect_prose_comment_blocks(req.comments, &mut classes);
+    classes
+}
+
+fn protect_prose_comment_blocks(comments: &[RawComment], classes: &mut [ClassifiedComment]) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for idx in 0..comments.len() {
+            if is_prose_block_member(comments, classes, idx) {
+                classes[idx].class = CommentClass::Keep;
+                classes[idx].reason = "part of prose comment block".into();
+                classes[idx].strippable = false;
+                changed = true;
+            }
+        }
+    }
+}
+
+fn is_prose_block_member(
+    comments: &[RawComment],
+    classes: &[ClassifiedComment],
+    idx: usize,
+) -> bool {
+    let c = &comments[idx];
+    if c.is_inline_trailing
+        || c.style != CommentStyle::Line
+        || !matches!(
+            classes[idx].class,
+            CommentClass::Corpse | CommentClass::Narration | CommentClass::AiResidue
+        )
+    {
+        return false;
+    }
+    adjacent_keep(comments, classes, idx, true) || adjacent_keep(comments, classes, idx, false)
+}
+
+fn adjacent_keep(
+    comments: &[RawComment],
+    classes: &[ClassifiedComment],
+    idx: usize,
+    previous: bool,
+) -> bool {
+    let neighbor_idx = if previous {
+        idx.checked_sub(1)
+    } else {
+        idx.checked_add(1).filter(|n| *n < comments.len())
+    };
+    let Some(nidx) = neighbor_idx else {
+        return false;
+    };
+    let (a, b) = if previous {
+        (&comments[nidx], &comments[idx])
+    } else {
+        (&comments[idx], &comments[nidx])
+    };
+    classes[nidx].class == CommentClass::Keep
+        && a.end_line + 1 == b.start_line
+        && a.style == CommentStyle::Line
+        && b.style == CommentStyle::Line
+        && !a.is_inline_trailing
+        && !b.is_inline_trailing
+}
+
 /// Classifies a single `RawComment` cleanly with strict keep-list precedence.
 #[must_use]
 pub fn classify_comment(req: &ClassifyRequest<'_>) -> ClassifiedComment {

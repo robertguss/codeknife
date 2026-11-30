@@ -8,10 +8,13 @@ use serde::Serialize;
 
 use crate::MapInput;
 use crate::edges::{MapEdge, ProposalDelta, build_edges_and_proposal};
+use crate::health::compute_map_health;
 
 #[derive(Serialize)]
 pub(crate) struct MapPayload {
     pub repo_name: String,
+    pub health_score: f32,
+    pub health_grade: String,
     pub total_files: usize,
     pub total_functions: usize,
     pub errors: usize,
@@ -98,6 +101,9 @@ pub(crate) fn build_payload(input: &MapInput<'_>) -> MapPayload {
     );
     let errors = count_severity(input.findings, Severity::Error);
     let warnings = count_severity(input.findings, Severity::Warning);
+    let infos = count_severity(input.findings, Severity::Info);
+    let total_loc: usize = nodes.iter().map(|n| n.loc).sum();
+    let (health_score, health_grade) = compute_map_health((errors, warnings, infos), total_loc);
     let repo_name = input
         .root
         .file_name()
@@ -106,6 +112,8 @@ pub(crate) fn build_payload(input: &MapInput<'_>) -> MapPayload {
         .to_string();
     MapPayload {
         repo_name,
+        health_score,
+        health_grade,
         total_files: input.model.files.len(),
         total_functions: input.metrics.functions.len(),
         errors,

@@ -86,7 +86,7 @@ fn collect_npm_pkg_entry(path_key: &str, meta: &serde_json::Value, acc: &mut Npm
     }
 }
 
-fn push_duplicate_majors(
+pub(crate) fn push_duplicate_majors(
     versions_by_pkg: BTreeMap<String, BTreeSet<String>>,
     rel: &str,
     dups: &mut Vec<DuplicateMajor>,

@@ -124,6 +124,8 @@ pub struct Item {
     pub is_async: bool,
     pub is_test: bool,
     pub is_entrypoint: bool,
+    #[serde(default)]
+    pub is_mutating_method: bool,
     pub start_line: usize,
     pub end_line: usize,
     pub start_byte: usize,

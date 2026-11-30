@@ -5,8 +5,8 @@ use tree_sitter::Node;
 
 use crate::common::FnRange;
 use crate::shared_extract::{
-    ExtractedAcc, RefDialect, RefSink, TestBodyRequest, analyze_test_body, collect_refs_and_fields,
-    detect_wrapper, populate_fn_body,
+    ExtractedAcc, RefDialect, RefSink, TestBodyRequest, analyze_test_body,
+    body_mutates_receiver_field, collect_refs_and_fields, detect_wrapper, populate_fn_body,
 };
 use crate::types::{ExtractedImport, ExtractedItem};
 
@@ -23,6 +23,7 @@ impl GoExtractor<'_> {
         for node in root.named_children(&mut cursor) {
             match node.kind() {
                 "import_declaration" => self.extract_imports(node),
+                "const_declaration" => self.extract_consts(node),
                 "type_declaration" => self.extract_types(node),
                 "function_declaration" => self.extract_fn(node, None, None),
                 "method_declaration" => self.extract_method(node),
@@ -50,6 +51,25 @@ impl GoExtractor<'_> {
             let mut cursor = n.walk();
             for c in n.children(&mut cursor) {
                 stack.push(c);
+            }
+        }
+    }
+
+    fn extract_consts(&mut self, node: Node<'_>) {
+        let mut cursor = node.walk();
+        for spec in node.named_children(&mut cursor) {
+            if spec.kind() != "const_spec" {
+                continue;
+            }
+            let mut nc = spec.walk();
+            for n in spec.children_by_field_name("name", &mut nc) {
+                if let Ok(name) = n.utf8_text(self.src) {
+                    let vis = go_visibility(name);
+                    self.acc.items.push(
+                        ExtractedItem::decl(ItemKind::Const, name.to_string(), vis, spec)
+                            .with_test(self.is_test_file),
+                    );
+                }
             }
         }
     }
@@ -119,14 +139,15 @@ impl GoExtractor<'_> {
     }
 
     fn extract_method(&mut self, node: Node<'_>) {
-        let (recv_var, recv_ty) = node
+        let (recv_var, recv_ty, is_ptr) = node
             .child_by_field_name("receiver")
             .map(|r| parse_go_receiver(r, self.src))
-            .unwrap_or((None, None));
-        self.extract_fn(node, recv_ty.as_deref(), recv_var.as_deref());
+            .unwrap_or((None, None, false));
+        let recv_info = recv_var.as_deref().map(|v| (v, is_ptr));
+        self.extract_fn(node, recv_ty.as_deref(), recv_info);
     }
 
-    fn extract_fn(&mut self, node: Node<'_>, owner: Option<&str>, recv_var: Option<&str>) {
+    fn extract_fn(&mut self, node: Node<'_>, owner: Option<&str>, recv_info: Option<(&str, bool)>) {
         let Some(name) = field_text(node, "name", self.src) else {
             return;
         };
@@ -140,7 +161,8 @@ impl GoExtractor<'_> {
         item.is_entrypoint = name == "main" && owner.is_none();
         item.params = extract_go_params(node, self.src);
         if let Some(body) = node.child_by_field_name("body") {
-            self.populate_go_body(body, &mut item, (item_idx, owner, recv_var));
+            let (recv_var, is_ptr) = recv_info.map_or((None, false), |(v, p)| (Some(v), p));
+            self.populate_go_body(body, &mut item, (item_idx, owner, recv_var, is_ptr));
         }
         self.acc.fn_ranges.push(FnRange {
             start_line: item.start_line,
@@ -154,7 +176,7 @@ impl GoExtractor<'_> {
         &mut self,
         body: Node<'_>,
         item: &mut ExtractedItem,
-        (item_idx, owner, recv_var): (usize, Option<&str>, Option<&str>),
+        (item_idx, owner, recv_var, is_ptr): (usize, Option<&str>, Option<&str>, bool),
     ) {
         let is_test_fn = item.kind == ItemKind::Test;
         populate_fn_body(item, body, self.src);
@@ -176,6 +198,9 @@ impl GoExtractor<'_> {
         let prefix = recv_var.map(|rv| format!("{rv}."));
         item.wrapper_target =
             detect_wrapper(body, self.src, owner, prefix.as_deref().unwrap_or(""));
+        if is_ptr && let Some(ref pfx) = prefix {
+            item.is_mutating_method = body_mutates_receiver_field(body, self.src, pfx);
+        }
         if is_test_fn {
             self.acc.tests.push(analyze_test_body(TestBodyRequest {
                 node: body,
@@ -213,17 +238,20 @@ fn go_visibility(name: &str) -> Visibility {
     }
 }
 
-fn parse_go_receiver(recv: Node<'_>, src: &[u8]) -> (Option<String>, Option<String>) {
+fn parse_go_receiver(recv: Node<'_>, src: &[u8]) -> (Option<String>, Option<String>, bool) {
     let mut cursor = recv.walk();
     for p in recv.named_children(&mut cursor) {
         if p.kind() == "parameter_declaration" {
             let var = field_text(p, "name", src);
-            let ty =
-                field_text(p, "type", src).map(|s| s.trim_start_matches('*').trim().to_string());
-            return (var, ty);
+            let raw_ty = field_text(p, "type", src);
+            let is_ptr = raw_ty
+                .as_deref()
+                .is_some_and(|s| s.trim_start().starts_with('*'));
+            let ty = raw_ty.map(|s| s.trim_start_matches('*').trim().to_string());
+            return (var, ty, is_ptr);
         }
     }
-    (None, None)
+    (None, None, false)
 }
 
 fn extract_go_params(node: Node<'_>, src: &[u8]) -> Vec<ParamInfo> {
@@ -233,11 +261,30 @@ fn extract_go_params(node: Node<'_>, src: &[u8]) -> Vec<ParamInfo> {
     let mut out = Vec::new();
     let mut cursor = plist.walk();
     for p in plist.named_children(&mut cursor) {
-        if p.kind() == "parameter_declaration" {
-            let name = field_text(p, "name", src).unwrap_or_else(|| "_".into());
-            let ty = field_text(p, "type", src);
-            let is_bool = ty.as_deref() == Some("bool");
-            out.push(ParamInfo { name, ty, is_bool });
+        if p.kind() != "parameter_declaration" {
+            continue;
+        }
+        let ty = field_text(p, "type", src);
+        let is_bool = ty.as_deref() == Some("bool");
+        let mut nc = p.walk();
+        let names: Vec<String> = p
+            .children_by_field_name("name", &mut nc)
+            .filter_map(|n| n.utf8_text(src).ok().map(str::to_string))
+            .collect();
+        if names.is_empty() && ty.is_some() {
+            out.push(ParamInfo {
+                name: "_".into(),
+                ty,
+                is_bool,
+            });
+        } else {
+            for name in names {
+                out.push(ParamInfo {
+                    name,
+                    ty: ty.clone(),
+                    is_bool,
+                });
+            }
         }
     }
     out

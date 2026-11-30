@@ -12,15 +12,19 @@ use tree_sitter::{Node, Tree};
 
 use crate::complexity::ComplexityStats;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackageRoot {
     pub name: String,
     pub rel_dir: String,
     pub language: Language,
     pub is_library_root: bool,
+    #[serde(default)]
+    pub ts_base_url: Option<String>,
+    #[serde(default)]
+    pub ts_paths: Vec<(String, Vec<String>)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedItem {
     pub kind: ItemKind,
     pub name: String,
@@ -30,6 +34,8 @@ pub struct ExtractedItem {
     pub is_async: bool,
     pub is_test: bool,
     pub is_entrypoint: bool,
+    #[serde(default)]
+    pub is_mutating_method: bool,
     pub start_line: usize,
     pub end_line: usize,
     pub start_byte: usize,
@@ -61,6 +67,7 @@ impl ExtractedItem {
             is_async: false,
             is_test: false,
             is_entrypoint: false,
+            is_mutating_method: false,
             start_line: node.start_position().row + 1,
             end_line: node.end_position().row + 1,
             start_byte: node.start_byte(),
@@ -108,7 +115,7 @@ impl ExtractedItem {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ExtractedWrapper {
     Forwarder {
         target_name: String,
@@ -120,14 +127,14 @@ pub enum ExtractedWrapper {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedImport {
     pub raw_path: String,
     pub line: usize,
     pub is_external: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedRef {
     pub from_item_idx: Option<usize>,
     pub target_name: String,
@@ -137,7 +144,7 @@ pub struct ExtractedRef {
     pub in_test: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedTest {
     pub item_idx: usize,
     pub name: String,
@@ -152,7 +159,7 @@ pub struct ExtractedTest {
     pub flake_smells: Vec<(usize, String)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedFile {
     pub module_qual: String,
     pub module_name: String,
@@ -173,6 +180,7 @@ pub enum MutationOp {
     ReturnDefault,
     BoundaryFlip,
     BoolFlip,
+    ArithmeticFlip,
     DeleteGuard,
 }
 

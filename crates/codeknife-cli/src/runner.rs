@@ -9,8 +9,7 @@ use codeknife_core::finding::{Finding, PrRiskBrief};
 use codeknife_core::guard::{GuardScope, evaluate_guard};
 use codeknife_core::ir::MetricsIr;
 
-use crate::cli::Cli;
-use crate::context::{AnalysisContext, sort_findings};
+use crate::context::{AnalysisContext, RunScope, sort_findings};
 use crate::groups::{GroupAOutput, GroupBOutput, run_group_a, run_group_b};
 use crate::metrics::{MetricsBuildInput, PrBriefInput, build_metrics_ir, build_pr_brief};
 
@@ -24,7 +23,7 @@ pub(crate) struct StaticSuiteResult {
 }
 
 pub(crate) struct SuiteRequest<'a> {
-    pub cli: &'a Cli,
+    pub scope: &'a RunScope,
     pub root: &'a Path,
     pub coverage_override: Option<&'a Path>,
     pub known_cli_flags: &'a BTreeSet<String>,
@@ -52,7 +51,7 @@ pub(crate) fn run_static_suite(
         },
         || {
             let scope = GuardScope {
-                base_rev: req.cli.since.as_deref(),
+                base_rev: req.scope.since.as_deref(),
                 changed_files: changed,
             };
             evaluate_guard(req.root, &ctx.model, &ctx.cfg, &scope)
@@ -81,7 +80,7 @@ fn assemble_suite(
         churn_counts: &churn_counts,
         clones_res: &clones_res,
     });
-    if !req.cli.no_cache {
+    if !req.scope.no_cache {
         metrics.write(req.root)?;
     }
     let pr_brief = optional_pr_brief(

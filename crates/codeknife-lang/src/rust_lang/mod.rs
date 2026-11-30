@@ -49,6 +49,8 @@ impl LanguageAdapter for RustAdapter {
                 rel_dir,
                 language: Language::Rust,
                 is_library_root: dir.join("src/lib.rs").is_file(),
+                ts_base_url: None,
+                ts_paths: Vec::new(),
             });
         }
         Ok(pkgs)
@@ -106,7 +108,10 @@ impl LanguageAdapter for RustAdapter {
         } else {
             format!("{from_qual}::{cleaned}")
         };
-        longest_tree_match(tree, &candidate)
+        if let Some(hit) = longest_tree_match(tree, &candidate) {
+            return Some(hit);
+        }
+        resolve_workspace_crate_import(tree, raw_import)
     }
 
     fn mutation_sites(&self, file: &SourceFile, tree: &Tree, items: &[Item]) -> Vec<MutationSite> {
@@ -119,6 +124,29 @@ impl LanguageAdapter for RustAdapter {
             language: Language::Rust,
         })
     }
+}
+
+fn resolve_workspace_crate_import(tree: &ModuleTree, raw_import: &str) -> Option<NodeId> {
+    let trimmed = raw_import.trim();
+    if trimmed.starts_with("crate::")
+        || trimmed.starts_with("super::")
+        || trimmed.starts_with("self::")
+    {
+        return None;
+    }
+    let (root_crate, rest) = trimmed
+        .split_once("::")
+        .map(|(c, r)| (c, Some(r)))
+        .unwrap_or((trimmed, None));
+    let hyphen_crate = root_crate.replace('_', "-");
+    let pkg_mod = [root_crate, hyphen_crate.as_str()]
+        .into_iter()
+        .find(|cand| tree.by_qual.contains_key(*cand))?;
+    let full = match rest {
+        Some(r) if !r.is_empty() => format!("{pkg_mod}::{r}"),
+        _ => pkg_mod.to_string(),
+    };
+    longest_tree_match(tree, &full)
 }
 
 fn longest_tree_match(tree: &ModuleTree, candidate: &str) -> Option<NodeId> {

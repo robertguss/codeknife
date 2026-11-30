@@ -1,9 +1,11 @@
-//! CoW-isolated worker overlays (`cp -cR` on macOS APFS / `cp --reflink=auto` on Linux / symlink fallback) and timeout runner.
+//! CoW-isolated worker overlays (`cp -cR` on macOS APFS / `cp --reflink=auto` on Linux) and timeout runner.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -13,15 +15,27 @@ use rayon::prelude::*;
 
 use crate::cache::MutantOutcome;
 
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".codeknife",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+];
+
 /// Guarded temporary worker workspace deleted automatically on drop.
 pub struct WorkerWorkspace {
     pub dir: PathBuf,
 }
 
 impl WorkerWorkspace {
-    /// Materializes an isolated copy of `repo_root` inside `.codeknife/workers/w_<id>`.
-    pub fn create(repo_root: &Path, worker_id: usize) -> Result<Self> {
-        let base = repo_root.join(".codeknife").join("workers");
+    /// Materializes an isolated lightweight copy of `repo_root` (in `/tmp` when `no_cache` is true).
+    pub fn create(repo_root: &Path, worker_id: usize, no_cache: bool) -> Result<Self> {
+        let base = worker_base_dir(repo_root, no_cache);
         std::fs::create_dir_all(&base)?;
         let dir = base.join(format!("w_{worker_id}_{}", std::process::id()));
         if dir.exists() {
@@ -33,25 +47,11 @@ impl WorkerWorkspace {
             let Ok(entry) = entry else { continue };
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
-            if matches!(name_s.as_ref(), ".git" | ".codeknife") {
+            if SKIP_DIRS.contains(&name_s.as_ref()) {
                 continue;
             }
-            let src = entry.path();
-            let dst = dir.join(&name);
-
-            // Symlink heavy read-only dependency caches where safe (node_modules, .venv),
-            // and clone source/build trees via CoW extents so Rust/Go/TS/Py compile cleanly in isolation.
-            if matches!(name_s.as_ref(), "node_modules" | ".venv" | "venv") {
-                #[cfg(unix)]
-                {
-                    if std::os::unix::fs::symlink(&src, &dst).is_ok() {
-                        continue;
-                    }
-                }
-            }
-            cow_copy(&src, &dst)?;
+            copy_top_entry(&entry.path(), &dir.join(&name), &name_s)?;
         }
-
         Ok(Self { dir })
     }
 }
@@ -62,13 +62,30 @@ impl Drop for WorkerWorkspace {
     }
 }
 
+pub(crate) fn worker_base_dir(repo_root: &Path, no_cache: bool) -> PathBuf {
+    if no_cache {
+        std::env::temp_dir().join(format!("codeknife-mutate-workers-{}", std::process::id()))
+    } else {
+        repo_root.join(".codeknife").join("workers")
+    }
+}
+
+fn copy_top_entry(src: &Path, dst: &Path, name_s: &str) -> Result<()> {
+    if matches!(name_s, "node_modules" | ".venv" | "venv") {
+        #[cfg(unix)]
+        if std::os::unix::fs::symlink(src, dst).is_ok() {
+            return Ok(());
+        }
+    }
+    cow_copy(src, dst)
+}
+
 fn cow_copy(src: &Path, dst: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         let status = Command::new("cp")
             .arg("-cR")
-            .arg(src)
-            .arg(dst)
+            .args([src, dst])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -80,8 +97,7 @@ fn cow_copy(src: &Path, dst: &Path) -> Result<()> {
     {
         let status = Command::new("cp")
             .args(["-R", "--reflink=auto"])
-            .arg(src)
-            .arg(dst)
+            .args([src, dst])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -112,6 +128,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 pub enum CommandStatus {
     Passed,
     Failed,
+    CompileError,
     TimedOut,
 }
 
@@ -121,6 +138,15 @@ pub fn run_test_with_timeout(
     cmd_str: &str,
     timeout: Duration,
 ) -> Result<(CommandStatus, Duration)> {
+    run_test_with_env(workdir, cmd_str, timeout, None)
+}
+
+fn run_test_with_env(
+    workdir: &Path,
+    cmd_str: &str,
+    timeout: Duration,
+    cargo_target: Option<&Path>,
+) -> Result<(CommandStatus, Duration)> {
     let parts = split_shell_words(cmd_str);
     let parsed = parse_command_parts(&parts)?;
     let started = Instant::now();
@@ -128,12 +154,30 @@ pub fn run_test_with_timeout(
     cmd.args(parsed.args)
         .envs(parsed.env_vars)
         .current_dir(workdir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if parsed.program == "cargo"
+        && let Some(target_dir) = cargo_target
+    {
+        cmd.env("CARGO_TARGET_DIR", target_dir);
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning test command `{cmd_str}`"))?;
-    wait_child_with_timeout(child, started, timeout)
+    let out_h = spawn_reader(child.stdout.take());
+    let err_h = spawn_reader(child.stderr.take());
+    wait_child_with_timeout(child, (out_h, err_h), started, timeout)
+}
+
+fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        let Some(r) = pipe else {
+            return String::new();
+        };
+        let mut buf = Vec::new();
+        let _ = r.take(65_536).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    })
 }
 
 struct ParsedCommand<'a> {
@@ -168,25 +212,52 @@ fn parse_command_parts(parts: &[String]) -> Result<ParsedCommand<'_>> {
 
 fn wait_child_with_timeout(
     mut child: std::process::Child,
+    (out_h, err_h): (JoinHandle<String>, JoinHandle<String>),
     started: Instant,
     timeout: Duration,
 ) -> Result<(CommandStatus, Duration)> {
     loop {
         if let Some(status) = child.try_wait()? {
-            let outcome = if status.success() {
-                CommandStatus::Passed
-            } else {
-                CommandStatus::Failed
-            };
-            return Ok((outcome, started.elapsed()));
+            let elapsed = started.elapsed();
+            let stdout = out_h.join().unwrap_or_default();
+            let stderr = err_h.join().unwrap_or_default();
+            let outcome = classify_exit_status(status.success(), &stdout, &stderr);
+            return Ok((outcome, elapsed));
         }
         if started.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = out_h.join();
+            let _ = err_h.join();
             return Ok((CommandStatus::TimedOut, started.elapsed()));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn classify_exit_status(success: bool, stdout: &str, stderr: &str) -> CommandStatus {
+    if success {
+        return CommandStatus::Passed;
+    }
+    if is_compile_or_syntax_error(stdout) || is_compile_or_syntax_error(stderr) {
+        CommandStatus::CompileError
+    } else {
+        CommandStatus::Failed
+    }
+}
+
+pub(crate) fn is_compile_or_syntax_error(output: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "error[E",
+        "could not compile",
+        "error TS",
+        "SyntaxError",
+        "IndentationError",
+        "[build failed]",
+        "cannot use ",
+        "undefined: ",
+    ];
+    NEEDLES.iter().any(|n| output.contains(n))
 }
 
 fn split_shell_words(input: &str) -> Vec<String> {
@@ -226,6 +297,7 @@ pub(crate) struct ParallelMutateSpec<'a> {
     pub test_cmd: &'a str,
     pub timeout: Duration,
     pub max_jobs: usize,
+    pub no_cache: bool,
 }
 
 pub(crate) fn run_mutants_parallel(
@@ -240,8 +312,7 @@ pub(crate) fn run_mutants_parallel(
             .into_par_iter()
             .map(|(key, site, sha)| {
                 let wid = next_wid.fetch_add(1, Ordering::Relaxed);
-                let outcome =
-                    execute_single_mutant(spec.root, &site, (spec.test_cmd, spec.timeout, wid));
+                let outcome = execute_single_mutant(spec, &site, (wid, jobs));
                 (key, site, sha, outcome)
             })
             .collect()
@@ -288,29 +359,38 @@ pub(crate) fn resolve_test_command(model: &CodeModel, explicit: Option<&str>) ->
 }
 
 fn execute_single_mutant(
-    repo_root: &Path,
+    spec: &ParallelMutateSpec<'_>,
     site: &MutationSite,
-    (test_cmd, timeout, worker_id): (&str, Duration, usize),
+    (wid, jobs): (usize, usize),
 ) -> MutantOutcome {
-    let Ok(ws) = WorkerWorkspace::create(repo_root, worker_id) else {
+    let Ok(ws) = WorkerWorkspace::create(spec.root, wid, spec.no_cache) else {
         return MutantOutcome::Survived;
     };
     let target_file = ws.dir.join(&site.file);
-    let Ok(src) = std::fs::read_to_string(&target_file) else {
+    let Ok(mut mutated) = std::fs::read_to_string(&target_file) else {
         return MutantOutcome::Survived;
     };
-    if site.end_byte > src.len() || site.start_byte > site.end_byte {
+    if site.end_byte > mutated.len() || site.start_byte > site.end_byte {
         return MutantOutcome::Survived;
     }
-    let mut mutated = src;
     mutated.replace_range(site.start_byte..site.end_byte, &site.replacement);
     if std::fs::write(&target_file, mutated).is_err() {
         return MutantOutcome::Survived;
     }
-    match run_test_with_timeout(&ws.dir, test_cmd, timeout) {
+    let cargo_target = resolve_cargo_target(spec, wid, jobs);
+    match run_test_with_env(&ws.dir, spec.test_cmd, spec.timeout, Some(&cargo_target)) {
         Ok((CommandStatus::Passed, _)) => MutantOutcome::Survived,
         Ok((CommandStatus::Failed, _)) => MutantOutcome::Killed,
         Ok((CommandStatus::TimedOut, _)) => MutantOutcome::Timeout,
+        Ok((CommandStatus::CompileError, _)) => MutantOutcome::Unviable,
         Err(_) => MutantOutcome::Survived,
+    }
+}
+
+fn resolve_cargo_target(spec: &ParallelMutateSpec<'_>, wid: usize, jobs: usize) -> PathBuf {
+    if jobs <= 1 {
+        spec.root.join("target")
+    } else {
+        worker_base_dir(spec.root, spec.no_cache).join(format!("cargo_target_{}", wid % jobs))
     }
 }

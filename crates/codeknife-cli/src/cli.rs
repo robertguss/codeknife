@@ -12,6 +12,7 @@ pub enum FormatArg {
     Agent,
     Json,
     Sarif,
+    Markdown,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, Default, PartialEq, Eq)]
@@ -68,6 +69,9 @@ pub enum Command {
         /// Run Tier-2 dynamic checks (mutation + HTML map) alongside static checks.
         #[arg(long, value_enum, default_value = "standard")]
         tier: CheckTier,
+        /// Fuse findings from installed native compiler/linters (clippy, ruff, tsc, go vet).
+        #[arg(long)]
+        deep: bool,
         /// Coverage file path (auto-discovered when omitted).
         #[arg(long)]
         coverage: Option<PathBuf>,
@@ -81,6 +85,9 @@ pub enum Command {
         /// Maximum number of top refactor tickets to emit.
         #[arg(long, default_value = "10")]
         top: usize,
+        /// Group findings into cross-blade root-cause work orders.
+        #[arg(long)]
+        grouped: bool,
         /// Optional coverage report path.
         #[arg(long)]
         coverage: Option<PathBuf>,
@@ -104,6 +111,12 @@ pub enum Command {
         /// Optional Clean Architecture / layer specification file (defaults to arch.toml).
         #[arg(long)]
         layers: Option<PathBuf>,
+        /// Automatically infer `[[layers]]` and `[[deny]]` rules from existing dependencies.
+        #[arg(long)]
+        infer: bool,
+        /// Write inferred `arch.toml` (or `--layers` target) to disk instead of stdout only.
+        #[arg(long)]
+        write: bool,
     },
 
     /// Blade 3: AST structural clone detector, duplicate DTO shapes & reinvented helper check.
@@ -210,6 +223,107 @@ pub enum Command {
 
     /// Print the Usage specification (`usage.jdx.dev`) generated from clap metadata.
     Usage,
+
+    /// Deterministic zero-LLM cascading autofix engine (dry-run by default).
+    Fix {
+        /// Write deterministic fixes to disk (defaults to dry-run preview without --write).
+        #[arg(long)]
+        write: bool,
+        /// Run compiler/test verification command after writing and bisect-rollback breaking patches.
+        #[arg(long)]
+        verify: bool,
+        /// Custom shell verification command used by `--verify`.
+        #[arg(long)]
+        verify_cmd: Option<String>,
+        /// Enable aggressive fixes (1-caller wrapper inlining, HTTP timeouts, unused dep removal).
+        #[arg(long)]
+        aggressive: bool,
+        /// Also run available native ecosystem formatters/fixers (`cargo fmt`, `ruff`, `biome`, `gofmt`).
+        #[arg(long)]
+        toolchains: bool,
+        /// Maximum cascading fix passes when `--write` is enabled.
+        #[arg(long, default_value = "3")]
+        max_passes: usize,
+    },
+
+    /// Blast-scoped smart test selector and runner targeting only affected tests.
+    Test {
+        /// Print targeted tests and commands without executing subprocesses.
+        #[arg(long)]
+        dry_run: bool,
+        /// Override test command directly instead of inferred per-ecosystem commands.
+        #[arg(long)]
+        test_cmd: Option<String>,
+    },
+
+    /// Focused, token-budgeted repository or target dossier for LLM reasoning.
+    Dossier {
+        /// Focus target: relative file path, suffix, function name, or qualified symbol.
+        #[arg(long)]
+        target: Option<String>,
+        /// Maximum root-cause work orders to include.
+        #[arg(long, default_value = "8")]
+        top: usize,
+        /// Character budget ceiling for code excerpts.
+        #[arg(long, default_value = "12000")]
+        budget: usize,
+        /// Optional coverage report path.
+        #[arg(long)]
+        coverage: Option<PathBuf>,
+    },
+
+    /// Pre-write Reuse Oracle: find existing functions/types matching an intent or snippet.
+    Reuse {
+        /// Natural-language intent or keyword query describing what you need.
+        query: String,
+        /// Optional language filter (rust, ts, js, python, go).
+        #[arg(long)]
+        lang: Option<String>,
+        /// Optional code snippet for structural similarity matching.
+        #[arg(long)]
+        snippet: Option<String>,
+        /// Maximum number of candidates to return.
+        #[arg(long, default_value = "8")]
+        top: usize,
+    },
+
+    /// Single-call end-to-end verification pipeline (optional fix -> strict check -> smart test).
+    Verify {
+        /// Apply deterministic zero-LLM fixes (`codeknife fix --write --verify`) before checking.
+        #[arg(long)]
+        fix: bool,
+        /// Include aggressive fixes when `--fix` is enabled.
+        #[arg(long)]
+        aggressive: bool,
+        /// Also invoke native ecosystem formatters/fixers when `--fix` is enabled.
+        #[arg(long)]
+        toolchains: bool,
+        /// Skip running scoped test commands after static checks.
+        #[arg(long)]
+        skip_tests: bool,
+        /// Explicit test command override for smart test verification.
+        #[arg(long)]
+        test_cmd: Option<String>,
+        /// Optional coverage report path.
+        #[arg(long)]
+        coverage: Option<PathBuf>,
+    },
+
+    /// Start native stdio JSON-RPC 2.0 Model Context Protocol (MCP) server.
+    Mcp,
+
+    /// Compute 0–100 repository health scorecard and track `.codeknife/history.jsonl` trends.
+    Score {
+        /// Record this scorecard snapshot into `.codeknife/history.jsonl`.
+        #[arg(long)]
+        record: bool,
+        /// Number of recent history snapshots to load for delta and sparkline trend.
+        #[arg(long, default_value = "10")]
+        history: usize,
+        /// Optional coverage report path.
+        #[arg(long)]
+        coverage: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -238,7 +352,7 @@ pub struct HookArgs {
     pub target: HookTarget,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
 pub enum HookTarget {
     /// Handle Claude Code PreToolUse JSON event on stdin.
     Claude,
