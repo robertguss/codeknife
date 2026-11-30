@@ -85,6 +85,12 @@ impl MutCollector<'_> {
         let Ok(op_txt) = op_node.utf8_text(self.bytes) else {
             return;
         };
+        let Ok(expr_txt) = node.utf8_text(self.bytes) else {
+            return;
+        };
+        if op_txt == "+" && expr_txt.contains(['"', '\'', '`']) {
+            return;
+        }
         let Some((op, repl)) = map_operator_mutation(op_txt) else {
             return;
         };
@@ -209,6 +215,10 @@ fn map_operator_mutation(op: &str) -> Option<(MutationOp, &'static str)> {
         ("||", MutationOp::BoolFlip, "&&"),
         ("and", MutationOp::BoolFlip, "or"),
         ("or", MutationOp::BoolFlip, "and"),
+        ("+", MutationOp::ArithmeticFlip, "-"),
+        ("-", MutationOp::ArithmeticFlip, "+"),
+        ("*", MutationOp::ArithmeticFlip, "/"),
+        ("/", MutationOp::ArithmeticFlip, "*"),
     ];
     TABLE
         .iter()
@@ -234,8 +244,9 @@ fn return_default_replacement(raw: &str, lang: Language) -> Option<String> {
         (Language::Rust, true, false) => "return Default::default();",
         (Language::Rust, false, true) => "false",
         (Language::Rust, false, false) => "Default::default()",
-        (Language::TypeScript | Language::JavaScript, _, true) => "return false;",
-        (Language::TypeScript | Language::JavaScript, _, false) => "return null as any;",
+        (Language::TypeScript, _, true) | (Language::JavaScript, _, true) => "return false;",
+        (Language::TypeScript, _, false) => "return null as any;",
+        (Language::JavaScript, _, false) => "return null;",
         (Language::Python, _, true) => "return False",
         (Language::Python, _, false) => "return None",
         (Language::Go, _, _) => return None,

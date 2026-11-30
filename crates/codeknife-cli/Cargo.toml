@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+authors.workspace = true
 description = "The Swiss Army Knife for deterministic code quality (CLI)"
 
 [[bin]]
@@ -39,6 +41,8 @@ codeknife-churn.workspace = true
 codeknife-blast.workspace = true
 codeknife-deps.workspace = true
 codeknife-docs.workspace = true
+codeknife-fix.workspace = true
+codeknife-intel.workspace = true
 codeknife-map.workspace = true
 
 [dev-dependencies]

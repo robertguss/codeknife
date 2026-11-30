@@ -1,6 +1,7 @@
 //! Blade 13: Offline self-contained interactive HTML Garden Map + `arch.toml` proposal simulator.
 
 mod edges;
+mod health;
 mod payload;
 
 use std::path::Path;

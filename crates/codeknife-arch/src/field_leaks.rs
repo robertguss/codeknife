@@ -13,21 +13,16 @@ const DATA_UTIL_EXACT: &[&str] = &[
     "default",
     "from",
     "into",
-    "file",
-    "item",
     "get",
-    "ancestors",
-    "module_qual_name",
-    "site_key",
-    "prune",
-    "tally",
-    "render",
-    "write",
+    "len",
+    "is_empty",
+    "iter",
     "fmt",
     "clone",
     "eq",
     "cmp",
     "hash",
+    "to_string",
     "String",
     "Error",
 ];
@@ -39,8 +34,17 @@ const DATA_UTIL_PREFIXES: &[&str] = &[
 
 const PASSIVE_CARRIER_SUFFIXES: &[&str] = &[
     "Opts", "Options", "Config", "Args", "Cli", "Params", "Limits", "Settings", "Metrics",
-    "Report", "Summary", "Result", "Entry", "Node", "Span", "Edge", "Info", "Ctx",
+    "Report", "Summary", "Result", "Entry", "Node", "Span", "Edge", "Info", "Ctx", "Context",
+    "Model", "Ir", "Graph", "Tree", "Spec", "Schema", "Snapshot", "Brief", "Dto",
 ];
+
+#[derive(Default, Clone, Copy)]
+struct TypeEncapsulation {
+    has_private: bool,
+    behavior_methods: usize,
+    mutating_methods: usize,
+    total_fields: usize,
+}
 
 pub(crate) fn check_field_leaks(
     model: &CodeModel,
@@ -78,11 +82,7 @@ fn collect_cross_module_field_accesses(
         if !is_exposed_external_field((model, graph), u, field_item, changed) {
             continue;
         }
-        let mod_name = model
-            .tree
-            .get(u.from_module)
-            .map(|n| n.qual_name.clone())
-            .unwrap_or_default();
+        let mod_name = model.module_qual_name(u.from_module);
         let ref_file = &model.file(model.references[u.ref_idx].from_file).path;
         let owner_str = field_item
             .owner_name
@@ -116,6 +116,12 @@ fn is_exposed_external_field(
         .map(|tid| graph.things[tid.0 as usize].home)
         .unwrap_or(field_item.module);
     if u.from_module == owner_home {
+        return false;
+    }
+    if u.kind == RefKind::FieldRead
+        && u.through_wrapper
+            .is_some_and(|wid| is_data_utility_name(&model.item(wid).name))
+    {
         return false;
     }
     let ref_file = &model.file(model.references[u.ref_idx].from_file).path;
@@ -182,22 +188,29 @@ fn build_leak_finding(
     )
 }
 
-fn collect_type_encapsulation(model: &CodeModel) -> HashMap<(NodeId, String), (bool, usize)> {
-    let mut caps: HashMap<(NodeId, String), (bool, usize)> = HashMap::new();
+fn collect_type_encapsulation(model: &CodeModel) -> HashMap<(NodeId, String), TypeEncapsulation> {
+    let mut caps: HashMap<(NodeId, String), TypeEncapsulation> = HashMap::new();
     for item in &model.items {
-        let Some(ref owner) = item.owner_name else {
-            continue;
-        };
-        let entry = caps
-            .entry((item.module, owner.clone()))
-            .or_insert((false, 0));
-        match item.kind {
-            ItemKind::Field if item.visibility != Visibility::Public => entry.0 = true,
-            ItemKind::Method if !item.is_test && !is_data_utility_name(&item.name) => entry.1 += 1,
-            _ => {}
+        if let Some(ref owner) = item.owner_name {
+            let entry = caps.entry((item.module, owner.clone())).or_default();
+            record_item_encapsulation(item, entry);
         }
     }
     caps
+}
+
+fn record_item_encapsulation(item: &Item, entry: &mut TypeEncapsulation) {
+    match item.kind {
+        ItemKind::Field => {
+            entry.total_fields += 1;
+            entry.has_private |= item.visibility != Visibility::Public;
+        }
+        ItemKind::Method if !item.is_test => {
+            entry.mutating_methods += usize::from(item.is_mutating_method);
+            entry.behavior_methods += usize::from(!is_data_utility_name(&item.name));
+        }
+        _ => {}
+    }
 }
 
 fn is_data_utility_name(n: &str) -> bool {
@@ -208,7 +221,7 @@ fn is_data_utility_name(n: &str) -> bool {
 
 fn is_passive_dto_field_read(
     field_item: &Item,
-    type_caps: &HashMap<(NodeId, String), (bool, usize)>,
+    type_caps: &HashMap<(NodeId, String), TypeEncapsulation>,
     has_external_write: bool,
 ) -> bool {
     if has_external_write {
@@ -217,15 +230,18 @@ fn is_passive_dto_field_read(
     let Some(ref owner) = field_item.owner_name else {
         return true;
     };
-    let (has_private, behavior_methods) = type_caps
+    let cap = type_caps
         .get(&(field_item.module, owner.clone()))
         .copied()
-        .unwrap_or((false, 0));
-    if has_private {
-        return false;
-    }
+        .unwrap_or_default();
     let is_passive_carrier = PASSIVE_CARRIER_SUFFIXES
         .iter()
         .any(|suf| owner.ends_with(suf));
-    behavior_methods < 2 || is_passive_carrier
+    if is_passive_carrier {
+        return true;
+    }
+    if cap.has_private {
+        return false;
+    }
+    cap.behavior_methods < 2 || (cap.mutating_methods == 0 && cap.total_fields >= 2)
 }

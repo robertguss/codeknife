@@ -39,9 +39,18 @@ fn inspect_rust_body_node(n: Node<'_>, sink: &mut RefSink<'_>) {
         }
     } else if kind == "macro_invocation" {
         collect_macro_calls(n, sink);
-    } else if kind == "field_expression" {
+    } else if kind == "field_expression" && !is_call_function_node(n, "call_expression") {
         record_rust_field_expr(n, line, sink);
     }
+}
+
+fn is_call_function_node(node: Node<'_>, call_kind: &str) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == call_kind
+            && parent
+                .child_by_field_name("function")
+                .is_some_and(|f| f.id() == node.id())
+    })
 }
 
 fn record_rust_field_expr(n: Node<'_>, line: usize, sink: &mut RefSink<'_>) {
@@ -150,4 +159,89 @@ fn split_rust_call(raw: &str) -> (Option<String>, String) {
 
 fn strip_generics(s: &str) -> String {
     s.split('<').next().unwrap_or(s).trim().to_string()
+}
+
+/// Strips `pub(...) use ` prefix and recursively expands grouped `{...}` Rust `use` paths.
+pub(super) fn expand_rust_use_paths(raw_stmt: &str) -> Vec<String> {
+    let trimmed = raw_stmt.trim().trim_end_matches(';').trim();
+    let after_use = if let Some(rest) = trimmed.strip_prefix("use ") {
+        rest.trim()
+    } else if let Some(pos) = trimmed.find(" use ") {
+        trimmed[pos + 5..].trim()
+    } else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    expand_use_tree("", after_use, &mut out);
+    out
+}
+
+fn expand_use_tree(prefix: &str, expr: &str, out: &mut Vec<String>) {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return;
+    }
+    if let Some((head, inner)) = split_brace_group(trimmed) {
+        let base = join_use_prefix(prefix, head.trim_end_matches("::"));
+        for item in split_top_level_commas(inner) {
+            expand_use_tree(&base, item, out);
+        }
+        return;
+    }
+    push_expanded_leaf(prefix, trimmed, out);
+}
+
+fn push_expanded_leaf(prefix: &str, expr: &str, out: &mut Vec<String>) {
+    let no_alias = strip_use_alias(expr);
+    let clean = no_alias.strip_suffix("::*").unwrap_or(no_alias).trim();
+    if clean == "self" {
+        if !prefix.is_empty() {
+            out.push(prefix.to_string());
+        }
+    } else if !clean.is_empty() && clean != "*" {
+        let full = join_use_prefix(prefix, clean);
+        if !full.is_empty() {
+            out.push(full);
+        }
+    }
+}
+
+fn strip_use_alias(s: &str) -> &str {
+    s.split(" as ").next().unwrap_or(s).trim()
+}
+
+fn join_use_prefix(prefix: &str, part: &str) -> String {
+    let p = part.trim();
+    if prefix.is_empty() {
+        p.to_string()
+    } else if p.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}::{p}")
+    }
+}
+
+fn split_brace_group(expr: &str) -> Option<(&str, &str)> {
+    let open = expr.find('{')?;
+    let close = expr.rfind('}')?;
+    (close > open).then(|| (&expr[..open], &expr[open + 1..close]))
+}
+
+fn split_top_level_commas(inner: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&inner[start..]);
+    parts
 }

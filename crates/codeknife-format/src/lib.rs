@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod human;
 pub mod json;
+pub mod markdown;
 pub mod picture;
 pub mod sarif;
 
@@ -18,6 +19,7 @@ pub enum OutputFormat {
     Agent,
     Json,
     Sarif,
+    Markdown,
 }
 
 impl OutputFormat {
@@ -29,6 +31,7 @@ impl OutputFormat {
             "agent" => Some(Self::Agent),
             "json" => Some(Self::Json),
             "sarif" => Some(Self::Sarif),
+            "markdown" | "md" => Some(Self::Markdown),
             _ => None,
         }
     }
@@ -49,6 +52,7 @@ impl OutputFormat {
             Self::Agent => ResolvedFormat::Agent,
             Self::Json => ResolvedFormat::Json,
             Self::Sarif => ResolvedFormat::Sarif,
+            Self::Markdown => ResolvedFormat::Markdown,
         }
     }
 }
@@ -59,6 +63,7 @@ pub enum ResolvedFormat {
     Agent,
     Json,
     Sarif,
+    Markdown,
 }
 
 #[must_use]
@@ -68,5 +73,6 @@ pub fn render(report: &RunReport, fmt: ResolvedFormat, max_agent_items: Option<u
         ResolvedFormat::Agent => agent::render_agent(report, max_agent_items),
         ResolvedFormat::Json => json::render_json(report),
         ResolvedFormat::Sarif => sarif::render_sarif(report),
+        ResolvedFormat::Markdown => markdown::render_markdown(report),
     }
 }

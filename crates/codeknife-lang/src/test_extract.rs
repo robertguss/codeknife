@@ -59,7 +59,7 @@ pub fn analyze_test_body(req: TestBodyRequest<'_>) -> ExtractedTest {
 fn inspect_test_node(cur: Node<'_>, src: &[u8], lang: Language, c: &mut TestCounters) {
     let kind = cur.kind();
     let line = cur.start_position().row + 1;
-    if is_branch_kind(kind) {
+    if is_branch_kind(kind) && !is_go_guard_assertion(kind, cur, src, lang) {
         c.control_flow_branches += 1;
     }
     if is_implicit_assert_node(kind, cur, src, lang) {
@@ -71,6 +71,22 @@ fn inspect_test_node(cur: Node<'_>, src: &[u8], lang: Language, c: &mut TestCoun
         let first_line = txt.lines().next().unwrap_or(txt);
         classify_test_expr(first_line, line, lang, c);
     }
+}
+
+fn is_go_guard_assertion(kind: &str, cur: Node<'_>, src: &[u8], lang: Language) -> bool {
+    if lang != Language::Go || kind != "if_statement" {
+        return false;
+    }
+    if cur.child_by_field_name("alternative").is_some() {
+        return false;
+    }
+    cur.utf8_text(src).is_ok_and(|txt| {
+        [
+            "t.Error", "t.Fatal", "t.Fail", "b.Error", "b.Fatal", "assert.", "require.",
+        ]
+        .iter()
+        .any(|p| txt.contains(p))
+    })
 }
 
 fn is_branch_kind(kind: &str) -> bool {
@@ -104,7 +120,11 @@ fn is_implicit_assert_node(kind: &str, cur: Node<'_>, src: &[u8], lang: Language
             .utf8_text(src)
             .is_ok_and(|t| t.contains("assert") || t.contains("panic!"));
     }
-    false
+    kind == "type_alias_declaration"
+        && matches!(lang, Language::TypeScript | Language::JavaScript)
+        && cur.utf8_text(src).is_ok_and(|t| {
+            t.contains("Expect<") || t.contains("AssertTrue<") || t.contains("AssertEqual<")
+        })
 }
 
 fn classify_test_expr(line_txt: &str, line: usize, lang: Language, c: &mut TestCounters) {
@@ -133,6 +153,10 @@ fn is_rust_assert(t: &str) -> bool {
         || t.starts_with("assert_")
         || t.starts_with("debug_assert")
         || t.starts_with("panic!(")
+        || t.starts_with("unreachable!(")
+        || t.starts_with("matches!(")
+        || t.starts_with("check!(")
+        || t.starts_with("assert_matches!")
         || [".assert()", ".assert_", ".success()", ".failure()"]
             .iter()
             .any(|p| t.contains(p))
@@ -142,6 +166,13 @@ fn is_js_assert(t: &str) -> bool {
     t.starts_with("assert(")
         || [
             "expect(",
+            "expect.assertions",
+            "t.is(",
+            "t.deepEqual(",
+            "t.throws(",
+            "t.true(",
+            "t.false(",
+            "fail(",
             "expectTypeOf(",
             "expectType<",
             "assert.",
@@ -157,9 +188,22 @@ fn is_js_assert(t: &str) -> bool {
 
 fn is_py_assert(t: &str) -> bool {
     t.starts_with("assert ")
-        || ["self.assert", ".assert_", "pytest.raises", "with raises("]
-            .iter()
-            .any(|p| t.contains(p))
+        || [
+            "self.assert",
+            "self.fail",
+            "assertRaises",
+            "assertWarns",
+            "assertLogs",
+            ".assert_",
+            "pytest.raises",
+            "pytest.warns",
+            "pytest.deprecated_call",
+            "pytest.fail",
+            "warnings.catch_warnings",
+            "with raises(",
+        ]
+        .iter()
+        .any(|p| t.contains(p))
 }
 
 fn is_go_assert(t: &str) -> bool {

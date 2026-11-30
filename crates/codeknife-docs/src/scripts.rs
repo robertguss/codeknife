@@ -6,6 +6,8 @@ use std::path::Path;
 use codeknife_core::finding::{Blade, Finding, Severity, Span};
 use ignore::WalkBuilder;
 
+use crate::project_cli::ProjectCli;
+
 #[derive(Default)]
 pub(crate) struct ProjectScripts {
     pub npm_scripts: BTreeSet<String>,
@@ -100,14 +102,19 @@ fn load_makefile_targets(root: &Path, ps: &mut ProjectScripts) {
 }
 
 pub(crate) fn check_cli_command_flags(
-    (cmd, known_cli_flags): (&str, &BTreeSet<String>),
+    (cmd, project_cli): (&str, &ProjectCli),
     (rel, ln): (&str, usize),
     out: &mut Vec<Finding>,
 ) {
-    if known_cli_flags.is_empty() || !cmd.starts_with("codeknife ") {
+    let mut parts = cmd.split_whitespace();
+    let Some(first) = parts.next() else {
         return;
-    }
-    for tok in cmd.split_whitespace().filter(|t| t.starts_with("--")) {
+    };
+    let bin = first.rsplit('/').next().unwrap_or(first);
+    let Some(known_cli_flags) = project_cli.binaries.get(bin).filter(|f| !f.is_empty()) else {
+        return;
+    };
+    for tok in parts.filter(|t| t.starts_with("--") && t.len() > 2) {
         let flag = tok.split('=').next().unwrap_or(tok);
         if !known_cli_flags.contains(flag) {
             out.push(
@@ -118,7 +125,7 @@ pub(crate) fn check_cli_command_flags(
                     Span::lines(rel, ln, ln).with_symbol(flag),
                 )
                 .with_advice(
-                    format!("documented CLI flag `{flag}` is not defined by `codeknife`"),
+                    format!("documented CLI flag `{flag}` is not defined by `{bin}`"),
                     "Update the documented flag to match the current CLI interface.",
                 )
                 .with_impact(40.0),

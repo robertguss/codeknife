@@ -6,6 +6,9 @@ use codeknife_core::finding::{Blade, Finding, Severity, Span};
 use codeknife_core::model::{Language, SourceFile};
 use tree_sitter::Node;
 
+use crate::secrets::{detect_high_entropy_secret, detect_secret_literal};
+use crate::sql::{is_interpolated_sql, is_safe_parameterized_sql_tag};
+
 pub(crate) struct SecFileScan<'a> {
     file: &'a SourceFile,
     bytes: &'a [u8],
@@ -35,6 +38,7 @@ impl<'a> SecFileScan<'a> {
         let txt = node.utf8_text(self.bytes).unwrap_or("");
         self.check_injection_and_xss(node, (kind, txt, line, end_line));
         self.check_weak_crypto_and_secret(node, (kind, txt, line));
+        self.check_deser_and_jwt((kind, txt, line));
         self.check_cors_wildcard((kind, txt, line, end_line));
         if matches!(kind, "call_expression" | "call" | "decorated_definition")
             && let Some((route_sig, has_auth)) = classify_route_registration(txt)
@@ -48,7 +52,7 @@ impl<'a> SecFileScan<'a> {
         node: Node<'_>,
         (kind, txt, line, end_line): (&str, &str, usize, usize),
     ) {
-        if is_interpolated_sql(kind, txt) {
+        if is_interpolated_sql(kind, txt) && !is_safe_parameterized_sql_tag(node, self.bytes) {
             let msg = "SQL query built via string interpolation/concatenation (SQL injection risk)";
             let hint =
                 "Use parameterized queries / bind placeholders instead of interpolating variables.";
@@ -94,6 +98,7 @@ impl<'a> SecFileScan<'a> {
         }
         if is_string_node(kind)
             && let Some(kind_name) = detect_secret_literal(txt)
+                .or_else(|| detect_high_entropy_secret(node, self.bytes, self.file.language, txt))
         {
             let msg = format!("potential hardcoded secret ({kind_name}) in source code");
             let hint = "Move credentials to environment variables or an Age/secret manager vault.";
@@ -101,6 +106,35 @@ impl<'a> SecFileScan<'a> {
                 ("CK_SEC_HARDCODED_SECRET", 95.0),
                 Span::lines(&self.file.path, line, line),
                 (&msg, hint),
+            ));
+        }
+    }
+
+    fn check_deser_and_jwt(&mut self, (kind, txt, line): (&str, &str, usize)) {
+        if !matches!(kind, "call_expression" | "call")
+            || txt.len() > 400
+            || txt.contains(".contains(")
+        {
+            return;
+        }
+        if is_unsafe_deser(txt) {
+            self.findings.push(sec_err(
+                ("CK_SEC_UNSAFE_DESER", 90.0),
+                Span::lines(&self.file.path, line, line),
+                (
+                    "unsafe deserialization (`pickle.load*`, `marshal.loads`, `yaml.load` without SafeLoader)",
+                    "Use `yaml.safe_load` / `SafeLoader` or a safe structured format like JSON.",
+                ),
+            ));
+        }
+        if is_jwt_none_or_noverify(txt) {
+            self.findings.push(sec_err(
+                ("CK_SEC_JWT_NONE", 90.0),
+                Span::lines(&self.file.path, line, line),
+                (
+                    "JWT verification weakened (`alg=none` or signature/expiration checks disabled)",
+                    "Enforce strong asymmetric/HMAC algorithms and keep signature/expiration checks enabled.",
+                ),
             ));
         }
     }
@@ -141,40 +175,6 @@ fn is_cors_wildcard_with_credentials(kind: &str, txt: &str) -> bool {
             && txt.contains("Credentials"))
             || (txt.contains("origin: '*'") && txt.contains("credentials: true"))
             || (txt.contains("allow_origins=[\"*\"]") && txt.contains("allow_credentials=True")))
-}
-
-fn is_interpolated_sql(kind: &str, txt: &str) -> bool {
-    let is_interp = match kind {
-        "template_string" => txt.contains("${"),
-        "macro_invocation" => {
-            txt.starts_with("format!") && (txt.contains("{}") || txt.contains('{'))
-        }
-        "binary_expression" => txt.contains('+'),
-        "string" => txt.starts_with("f\"") || txt.starts_with("f'") || txt.contains("%s"),
-        _ => false,
-    };
-    if !is_interp {
-        return false;
-    }
-    let upper = txt.to_ascii_uppercase();
-    let allow_backtick_prefix = kind == "template_string";
-    ["SELECT ", "INSERT INTO ", "UPDATE ", "DELETE FROM "]
-        .iter()
-        .any(|kw| has_sql_keyword(&upper, kw, allow_backtick_prefix))
-}
-
-fn has_sql_keyword(upper: &str, kw: &str, allow_backtick_prefix: bool) -> bool {
-    let bytes = upper.as_bytes();
-    let mut start = 0usize;
-    while let Some(rel) = upper[start..].find(kw) {
-        let idx = start + rel;
-        start = idx + kw.len();
-        if !allow_backtick_prefix && idx > 0 && bytes[idx - 1] == b'`' {
-            continue;
-        }
-        return true;
-    }
-    false
 }
 
 fn is_cmd_injection(lang: Language, kind: &str, txt: &str) -> bool {
@@ -219,6 +219,29 @@ fn is_xss_sink(lang: Language, node: Node<'_>, bytes: &[u8], txt: &str) -> bool 
     kind == "call_expression" && (txt.starts_with("document.write(") || txt.starts_with("eval("))
 }
 
+fn is_unsafe_deser(txt: &str) -> bool {
+    let trimmed = txt.trim_start();
+    trimmed.starts_with("pickle.loads(")
+        || trimmed.starts_with("pickle.load(")
+        || trimmed.starts_with("marshal.loads(")
+        || trimmed.starts_with("unserialize(")
+        || (trimmed.starts_with("yaml.load(")
+            && !trimmed.contains("SafeLoader")
+            && !trimmed.contains("CSafeLoader")
+            && !trimmed.contains("BaseLoader"))
+}
+
+fn is_jwt_none_or_noverify(txt: &str) -> bool {
+    let lower = txt.to_ascii_lowercase();
+    (lower.contains("jwt") || lower.contains("verify(") || lower.contains("decode("))
+        && (lower.contains("\"none\"")
+            || lower.contains("'none'")
+            || lower.contains("verify_signature: false")
+            || lower.contains("verify_signature\": false")
+            || lower.contains("verify: false")
+            || lower.contains("ignoreexpiration: true"))
+}
+
 fn is_weak_crypto_call(kind: &str, txt: &str) -> bool {
     if !matches!(kind, "call_expression" | "call") {
         return false;
@@ -252,29 +275,6 @@ fn has_auth_context(node: Node<'_>, bytes: &[u8]) -> bool {
         cur = n.parent();
     }
     false
-}
-
-fn detect_secret_literal(raw: &str) -> Option<&'static str> {
-    let unquoted = raw.trim_matches(['"', '\'', '`']);
-    if unquoted.len() < 16 {
-        return None;
-    }
-    if unquoted.starts_with("sk-proj-") || unquoted.starts_with("sk_live_") {
-        return Some("API secret key");
-    }
-    if unquoted.starts_with("ghp_") || unquoted.starts_with("gho_") {
-        return Some("GitHub personal access token");
-    }
-    if unquoted.starts_with("AKIA") && unquoted.len() == 20 {
-        return Some("AWS access key ID");
-    }
-    if unquoted.len() >= 32
-        && unquoted.contains("-----BEGIN ")
-        && unquoted.contains("PRIVATE KEY-----")
-    {
-        return Some("private key block");
-    }
-    None
 }
 
 fn classify_route_registration(txt: &str) -> Option<(String, bool)> {

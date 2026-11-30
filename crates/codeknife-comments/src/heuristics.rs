@@ -77,7 +77,11 @@ pub(crate) fn is_banner(lower: &str, body: &str) -> bool {
 }
 
 pub(crate) fn is_commented_out_code(body: &str, lang: Language, path: &str) -> bool {
-    if body.is_empty() || body.starts_with("```") {
+    if body.is_empty()
+        || body.starts_with("```")
+        || body.starts_with(">>>")
+        || body.starts_with("... ")
+    {
         return false;
     }
     let lower = body.trim_start().to_ascii_lowercase();

@@ -191,6 +191,31 @@ const NODE_BUILTINS: &[&str] = &[
     "buffer",
     "process",
     "net",
+    "worker_threads",
+    "timers",
+    "perf_hooks",
+    "querystring",
+    "readline",
+    "zlib",
+    "dns",
+    "tls",
+    "dgram",
+    "vm",
+    "v8",
+    "inspector",
+    "async_hooks",
+    "diagnostics_channel",
+    "module",
+    "tty",
+    "string_decoder",
+    "cluster",
+    "http2",
+    "wasi",
+    "test",
+    "constants",
+    "console",
+    "punycode",
+    "domain",
 ];
 
 pub(crate) fn python_aliases(dist_norm: &str) -> &'static [&'static str] {
@@ -215,5 +240,16 @@ pub(crate) fn is_builtin_python_pkg(pkg: &str) -> bool {
 }
 
 pub(crate) fn is_builtin_node_pkg(pkg: &str) -> bool {
-    pkg.starts_with("node:") || NODE_BUILTINS.contains(&pkg)
+    [
+        "node:",
+        "bun:",
+        "deno:",
+        "cloudflare:",
+        "jsr:",
+        "npm:",
+        "virtual:",
+    ]
+    .iter()
+    .any(|prefix| pkg.starts_with(prefix))
+        || NODE_BUILTINS.contains(&pkg)
 }

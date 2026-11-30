@@ -10,7 +10,6 @@ description = "CodeKnife component: codeknife-arch"
 anyhow.workspace = true
 codeknife-core.workspace = true
 globset.workspace = true
-rayon.workspace = true
 serde.workspace = true
 toml.workspace = true
 

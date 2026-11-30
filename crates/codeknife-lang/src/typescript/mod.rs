@@ -1,6 +1,8 @@
 //! Tier-1 TypeScript & JavaScript adapter (`package.json`, `tsconfig.json`, ESM/CJS, JSX/TSX, Vitest/Jest).
 
 mod extract;
+mod implements;
+mod tsconfig;
 
 use std::path::Path;
 
@@ -16,6 +18,7 @@ use crate::types::{
 };
 
 use self::extract::TsExtractor;
+use self::tsconfig::load_tsconfig;
 
 pub struct TypeScriptAdapter {
     pub language: Language,
@@ -36,6 +39,9 @@ impl LanguageAdapter for TypeScriptAdapter {
                 continue;
             };
             push_js_package_pair(root, &dir, &raw, &mut pkgs);
+        }
+        if pkgs.is_empty() && root.join("tsconfig.json").is_file() {
+            push_js_package_pair(root, root, "{}", &mut pkgs);
         }
         Ok(pkgs)
     }
@@ -62,6 +68,8 @@ impl LanguageAdapter for TypeScriptAdapter {
         };
         let mut acc = ExtractedAcc::default();
         TsExtractor {
+            root: ctx.root,
+            package: ctx.package,
             src: ctx.source.as_bytes(),
             lang: self.language,
             is_test_file,
@@ -125,23 +133,26 @@ fn push_js_package_pair(root: &Path, dir: &Path, raw: &str, pkgs: &mut Vec<Packa
         || parsed.get("main").is_some()
         || parsed.get("module").is_some();
 
+    let (ts_base_url, ts_paths) = load_tsconfig(root, dir);
     for lang in [Language::TypeScript, Language::JavaScript] {
         pkgs.push(PackageRoot {
             name: name.clone(),
             rel_dir: rel_dir.clone(),
             language: lang,
             is_library_root: is_lib,
+            ts_base_url: ts_base_url.clone(),
+            ts_paths: ts_paths.clone(),
         });
     }
 }
 
 fn strip_js_ext(path: &str) -> &str {
-    path.trim_end_matches(".tsx")
-        .trim_end_matches(".ts")
-        .trim_end_matches(".jsx")
-        .trim_end_matches(".js")
-        .trim_end_matches(".mjs")
-        .trim_end_matches(".cjs")
+    for ext in [".mts", ".cts", ".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs"] {
+        if let Some(stripped) = path.strip_suffix(ext) {
+            return stripped;
+        }
+    }
+    path
 }
 
 fn ts_import_candidates(from_file: &str, base_dir: &Path, clean: &str) -> Vec<String> {

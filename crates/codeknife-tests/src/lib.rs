@@ -183,6 +183,7 @@ struct TestUnitCtx<'a> {
     unit: &'a TestUnit,
     path: &'a str,
     span: Span,
+    delegates_to_assertion: bool,
 }
 
 fn evaluate_test_theater(
@@ -203,6 +204,7 @@ fn evaluate_test_theater(
                 path,
                 span: Span::lines(path, unit.start_line, unit.end_line)
                     .with_symbol(unit.name.clone()),
+                delegates_to_assertion: test_delegates_to_assertion(model, unit),
             };
             auditor.audit_unit(&ctx);
         }
@@ -241,8 +243,16 @@ impl TestTheaterAuditor<'_> {
     fn check_assertions(&mut self, ctx: &TestUnitCtx<'_>) {
         let t = ctx.unit;
         if t.total_assertions == 0 {
+            if ctx.delegates_to_assertion {
+                return;
+            }
+            let sev = if self.strict {
+                Severity::Error
+            } else {
+                Severity::Warning
+            };
             self.out.push(
-                Finding::new("CK_TEST_ZERO_ASSERT", Blade::Tests, Severity::Error, ctx.span.clone())
+                Finding::new("CK_TEST_ZERO_ASSERT", Blade::Tests, sev, ctx.span.clone())
                     .with_advice(
                         format!("test `{}` executes with zero assertions", t.name),
                         "Assert concrete observable outputs or side effects through the public interface.",
@@ -294,6 +304,59 @@ impl TestTheaterAuditor<'_> {
             );
         }
     }
+}
+
+fn test_delegates_to_assertion(model: &CodeModel, unit: &TestUnit) -> bool {
+    model.references.iter().any(|r| {
+        r.kind == codeknife_core::model::RefKind::Call
+            && r.from_file == unit.file
+            && (r.from_item == Some(unit.id) || (unit.start_line..=unit.end_line).contains(&r.line))
+            && r.target_item
+                .is_some_and(|target| target_contains_assertion(model, target, unit.file))
+    })
+}
+
+fn target_contains_assertion(
+    model: &CodeModel,
+    target: codeknife_core::model::ItemId,
+    unit_file: codeknife_core::model::FileId,
+) -> bool {
+    if model
+        .tests
+        .iter()
+        .any(|t| t.id == target && t.total_assertions > 0)
+    {
+        return true;
+    }
+    let item = model.item(target);
+    if item.file != unit_file {
+        return false;
+    }
+    let file = model.file(item.file);
+    let end = item.end_byte.min(file.source.len());
+    let start = item.start_byte.min(end);
+    source_has_assertion(&file.source[start..end])
+}
+
+fn source_has_assertion(src: &str) -> bool {
+    [
+        "assert!",
+        "assert ",
+        "assert_eq!",
+        "assert_ne!",
+        "assert_matches!",
+        "debug_assert",
+        "expect(",
+        "assert.",
+        "require.",
+        "t.Fatal",
+        "t.Error",
+        "pytest.raises",
+        "pytest.warns",
+        "self.assert",
+    ]
+    .iter()
+    .any(|p| src.contains(p))
 }
 
 fn suggest_coverage_hint(model: &CodeModel) -> String {
@@ -448,5 +511,103 @@ mod tests {
             .collect();
         assert!(!uncov.is_empty());
         assert!(uncov.iter().all(|f| f.severity == Severity::Info));
+    }
+    #[test]
+    fn guard_assertions_type_assertions_and_helper_delegation_count() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("go")).unwrap();
+        std::fs::write(
+            root.join("go/go.mod"),
+            "module example.com/guard\ngo 1.22\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("go/guard_test.go"),
+            r#"package guard
+import "testing"
+func TestGuards(t *testing.T) {
+    if err != nil { t.Fatal(err) }
+    if err != nil { t.Fatal(err) }
+    if err != nil { t.Fatal(err) }
+    if err != nil { t.Fatal(err) }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("py")).unwrap();
+        std::fs::write(
+            root.join("py/test_warns.py"),
+            "import pytest\ndef test_warns():\n    with pytest.warns(UserWarning):\n        pow(1, 1)\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("ts")).unwrap();
+        std::fs::write(
+            root.join("ts/types.test.ts"),
+            "test('compile types', () => {\n  type verify = Expect<Equal<A, B>>;\n});\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("rs/src")).unwrap();
+        std::fs::write(
+            root.join("rs/Cargo.toml"),
+            "[package]\nname=\"helpertest\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("rs/src/lib.rs"),
+            r#"
+pub fn branchy(x: bool) -> bool { x }
+#[cfg(test)]
+mod tests {
+    fn helper() { assert_eq!(1, 1); }
+    #[test]
+    fn delegates_to_helper() { helper(); }
+    #[test]
+    fn empty_smoke() { let _ = branchy(true); }
+}
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::default();
+        let model = build_code_model(root, &cfg).unwrap();
+        let res = analyze(&model, &cfg, None, &TestsOptions::default()).unwrap();
+        assert!(
+            !res.findings
+                .iter()
+                .any(|f| { f.rule == "CK_TEST_BRANCHING" && f.location.file.starts_with("go/") }),
+            "Go guard assertions must not count as branching: {:?}",
+            res.findings
+        );
+        let zero_symbols: Vec<_> = res
+            .findings
+            .iter()
+            .filter(|f| f.rule == "CK_TEST_ZERO_ASSERT")
+            .filter_map(|f| f.location.symbol.clone())
+            .collect();
+        assert!(
+            zero_symbols.iter().any(|s| s.contains("empty_smoke")),
+            "{zero_symbols:?}"
+        );
+        assert!(
+            !zero_symbols
+                .iter()
+                .any(|s| s.contains("delegates_to_helper")),
+            "{zero_symbols:?}"
+        );
+        assert!(
+            !zero_symbols.iter().any(|s| s.contains("test_warns")),
+            "{zero_symbols:?}"
+        );
+        assert!(
+            !zero_symbols.iter().any(|s| s.contains("compile types")),
+            "{zero_symbols:?}"
+        );
+        let empty = res
+            .findings
+            .iter()
+            .find(|f| f.rule == "CK_TEST_ZERO_ASSERT" && f.message.contains("empty_smoke"))
+            .unwrap();
+        assert_eq!(empty.severity, Severity::Warning);
     }
 }

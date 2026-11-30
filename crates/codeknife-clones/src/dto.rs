@@ -45,9 +45,24 @@ fn collect_dto_candidates(model: &CodeModel) -> Vec<&Item> {
                 ItemKind::Struct | ItemKind::Class | ItemKind::Interface
             ) && i.fields.len() >= 4
                 && !i.is_test
+                && !is_tutorial_example_path(&model.file(i.file).path)
                 && non_trivial_methods.get(&i.id).copied().unwrap_or(0) == 0
         })
         .collect()
+}
+
+fn is_tutorial_example_path(path: &str) -> bool {
+    [
+        "docs_src/",
+        "examples/",
+        "_examples/",
+        "benchmarks/",
+        "bench/",
+        "fixtures/",
+        "testdata/",
+    ]
+    .iter()
+    .any(|dir| path.starts_with(dir) || path.contains(&format!("/{dir}")))
 }
 
 fn dto_field_overlap(a: &Item, b: &Item) -> Option<f64> {

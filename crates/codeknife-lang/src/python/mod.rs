@@ -45,6 +45,8 @@ impl LanguageAdapter for PythonAdapter {
                 rel_dir,
                 language: Language::Python,
                 is_library_root: true,
+                ts_base_url: None,
+                ts_paths: Vec::new(),
             });
         }
         Ok(pkgs)
@@ -86,13 +88,13 @@ impl LanguageAdapter for PythonAdapter {
     fn resolve_module(
         &self,
         from_module: NodeId,
-        _from_file: &str,
+        from_file: &str,
         raw_import: &str,
         tree: &ModuleTree,
     ) -> Option<NodeId> {
         let from_qual = &tree.get(from_module)?.qual_name;
         let trimmed = raw_import.trim();
-        let candidate = build_py_import_candidate(from_qual, trimmed);
+        let candidate = build_py_import_candidate(from_qual, from_file, trimmed);
         if let Some(id) = longest_py_module(tree, &candidate) {
             return Some(id);
         }
@@ -118,14 +120,19 @@ fn is_py_entry_file(rel_path: &str, source: &str) -> bool {
         || source.contains("if __name__ == '__main__'")
 }
 
-fn build_py_import_candidate(from_qual: &str, trimmed: &str) -> String {
+fn build_py_import_candidate(from_qual: &str, from_file: &str, trimmed: &str) -> String {
     if !trimmed.starts_with('.') {
         return trimmed.to_string();
     }
     let dots = trimmed.chars().take_while(|&c| c == '.').count();
     let rest = &trimmed[dots..];
     let mut parts: Vec<&str> = from_qual.split('.').collect();
-    for _ in 0..dots {
+    let pops = if from_file.ends_with("/__init__.py") {
+        dots.saturating_sub(1)
+    } else {
+        dots
+    };
+    for _ in 0..pops {
         parts.pop();
     }
     if !rest.is_empty() {

@@ -2,7 +2,10 @@
 
 mod builtins;
 mod lockfiles;
+mod lockfiles_extra;
+mod manifest_types;
 pub mod manifests;
+mod manifests_python;
 pub mod registry;
 mod scan;
 
@@ -173,6 +176,156 @@ mod tests {
         assert!(
             res.findings.is_empty(),
             "expected zero false positives across go/python/rust deps, got: {:?}",
+            res.findings
+        );
+    }
+
+    #[test]
+    fn recognizes_js_workspace_packages_and_pnpm_yarn_uv_duplicate_majors() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        std::fs::create_dir_all(root.join("packages/shared/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/web/src")).unwrap();
+        std::fs::write(
+            root.join("packages/shared/package.json"),
+            r#"{"name":"@acme/shared"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/shared/src/index.ts"),
+            "export const ok = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/web/package.json"),
+            r#"{"name":"@acme/web"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/web/src/main.ts"),
+            "import { ok } from '@acme/shared';\nexport const run = () => ok;\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\npackages:\n  'lodash@4.17.21':\n    resolution: {}\n  'lodash@3.10.1':\n    resolution: {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("yarn.lock"),
+            "chalk@^4.0.0:\n  version \"4.1.2\"\n\nchalk@^5.0.0:\n  version \"5.3.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("uv.lock"),
+            "[[package]]\nname = \"urllib3\"\nversion = \"1.26.18\"\n\n[[package]]\nname = \"urllib3\"\nversion = \"2.2.0\"\n",
+        )
+        .unwrap();
+
+        let model = build_code_model(root, &Config::default()).unwrap();
+        let res = analyze(&model, None, &DepsOptions::default()).unwrap();
+        assert!(
+            !res.findings.iter().any(|f| f.rule == "CK_DEP_PHANTOM"),
+            "JS workspace package @acme/shared should not trigger CK_DEP_PHANTOM: {:?}",
+            res.findings
+        );
+        let dups: Vec<&str> = res
+            .findings
+            .iter()
+            .filter(|f| f.rule == "CK_DEP_DUPLICATE_VERSION")
+            .filter_map(|f| f.location.symbol.as_deref())
+            .collect();
+        assert!(
+            dups.contains(&"lodash"),
+            "pnpm-lock.yaml duplicate missing: {dups:?}"
+        );
+        assert!(
+            dups.contains(&"chalk"),
+            "yarn.lock duplicate missing: {dups:?}"
+        );
+        assert!(
+            dups.contains(&"urllib3"),
+            "uv.lock duplicate missing: {dups:?}"
+        );
+    }
+    #[test]
+    fn parses_table_target_python_groups_peer_optional_and_protocol_imports() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"[package]
+name = "demo"
+version = "0.1.0"
+
+[dependencies.clap]
+version = "4"
+
+[target.'cfg(unix)'.dependencies]
+nix = "0.29"
+
+[target.'cfg(unix)'.dependencies.cmake]
+version = "0.1"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("pyproject.toml"),
+            r#"[project]
+name = "demo-py"
+dependencies = ["requests>=2"]
+[project.optional-dependencies]
+test = ["pytest>=8"]
+[dependency-groups]
+lint = ["ruff>=0.7"]
+[tool.poetry.dependencies]
+python = "^3.12"
+click = "^8"
+[tool.poetry.group.dev.dependencies]
+mypy = "^1"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"demo-js","peerDependencies":{"react":"^19"},"optionalDependencies":{"fsevents":"^2"}}"#,
+        )
+        .unwrap();
+
+        let inv = crate::manifests::collect_manifests(root);
+        let dep = |name: &str| {
+            inv.declared
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        assert!(!dep("clap").is_dev);
+        assert!(dep("nix").is_dev);
+        assert!(dep("cmake").is_dev);
+        assert!(!dep("requests").is_dev);
+        assert!(dep("pytest").is_dev);
+        assert!(dep("ruff").is_dev);
+        assert!(!dep("click").is_dev);
+        assert!(dep("mypy").is_dev);
+        assert!(dep("react").is_dev);
+        assert!(dep("fsevents").is_dev);
+
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/main.ts"),
+            "import { test } from 'bun:test';\nimport mitata from 'npm:mitata';\nexport const x = [test, mitata];\n",
+        )
+        .unwrap();
+        let model = build_code_model(root, &Config::default()).unwrap();
+        let res = analyze(&model, None, &DepsOptions::default()).unwrap();
+        assert!(
+            !res.findings.iter().any(|f| {
+                f.rule == "CK_DEP_PHANTOM"
+                    && (f.message.contains("bun:test") || f.message.contains("npm:mitata"))
+            }),
+            "protocol imports must not be phantom deps: {:?}",
             res.findings
         );
     }

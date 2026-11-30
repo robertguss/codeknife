@@ -43,7 +43,7 @@ impl Language {
     pub fn parse(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
             "rust" | "rs" => Some(Language::Rust),
-            "typescript" | "ts" | "tsx" => Some(Language::TypeScript),
+            "typescript" | "ts" | "tsx" | "mts" | "cts" => Some(Language::TypeScript),
             "javascript" | "js" | "jsx" | "mjs" | "cjs" => Some(Language::JavaScript),
             "python" | "py" => Some(Language::Python),
             "go" | "golang" => Some(Language::Go),

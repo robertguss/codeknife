@@ -152,6 +152,31 @@ impl GitContext {
         Ok((!blob.data.contains(&0)).then(|| String::from_utf8_lossy(&blob.data).into_owned()))
     }
 
+    /// Reads `rel_path` (relative to `root`) at `rev`, scoping sub-directories inside `self.workdir`.
+    pub fn read_file_in_scope(
+        &self,
+        root: &Path,
+        rev: &str,
+        rel_path: &str,
+    ) -> Result<Option<String>> {
+        let wd = self
+            .workdir
+            .canonicalize()
+            .unwrap_or_else(|_| self.workdir.clone());
+        let target = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let scoped = match target.strip_prefix(&wd) {
+            Ok(pfx) if !pfx.as_os_str().is_empty() => format!(
+                "{}/{}",
+                pfx.to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_end_matches('/'),
+                rel_path
+            ),
+            _ => rel_path.to_string(),
+        };
+        self.read_file_at_rev(rev, &scoped)
+    }
+
     /// Resolves a sensible base ref (`--since` value, or `HEAD`, or `main`, or `origin/main`).
     #[must_use]
     pub fn resolve_base_ref(&self, requested: Option<&str>) -> Option<String> {
@@ -162,6 +187,13 @@ impl GitContext {
             .into_iter()
             .find(|c| self.repo.rev_parse_single(*c).is_ok())
             .map(str::to_string)
+    }
+
+    /// Returns the abbreviated 12-char SHA for `HEAD`, or `None` on an unborn repo.
+    #[must_use]
+    pub fn head_sha(&self) -> Option<String> {
+        let id = self.repo.rev_parse_single("HEAD").ok()?;
+        Some(id.to_string().chars().take(12).collect())
     }
 
     /// Collects changed working-tree files + files differing from `since_ref` (if provided).

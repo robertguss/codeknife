@@ -75,9 +75,7 @@ fn build_module_metrics(ctx: &AnalysisContext, findings: &[Finding]) -> Vec<Modu
     }
     ctx.model
         .tree
-        .nodes
-        .iter()
-        .skip(1)
+        .iter_modules()
         .map(|n| {
             let q = ctx.model.module_qual_name(n.id);
             let (shown, total) = items_by_mod.get(&n.id).copied().unwrap_or((0, 0));

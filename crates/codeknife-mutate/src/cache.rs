@@ -17,6 +17,7 @@ pub enum MutantOutcome {
     Killed,
     Survived,
     Timeout,
+    Unviable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,10 +29,13 @@ pub struct CachedMutant {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MutateCache {
-    pub entries: BTreeMap<String, CachedMutant>,
+    entries: BTreeMap<String, CachedMutant>,
 }
 
 impl MutateCache {
+    pub fn record(&mut self, key: String, entry: CachedMutant) {
+        self.entries.insert(key, entry);
+    }
     pub fn load(root: &Path) -> Result<Self> {
         let p = root.join(CACHE_FILE);
         if !p.exists() {

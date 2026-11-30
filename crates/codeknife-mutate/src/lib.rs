@@ -16,6 +16,7 @@ use codeknife_lang::{MutationSite, adapter_for, parse_source};
 use crate::cache::{CachedMutant, MutantOutcome, MutateCache};
 use crate::worker::{
     ParallelMutateSpec, measure_baseline_timeout, resolve_test_command, run_mutants_parallel,
+    worker_base_dir,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -36,6 +37,7 @@ pub struct MutateResult {
     pub executed: usize,
     pub killed: usize,
     pub survived: usize,
+    pub unviable: usize,
     pub cached_killed: usize,
     pub skipped_uncovered: usize,
     pub notes: Vec<String>,
@@ -152,6 +154,32 @@ impl MutateRunner<'_> {
         total_sites: usize,
         skipped_uncovered: usize,
     ) -> Result<MutateResult> {
+        let (test_cmd, timeout) = self.resolve_campaign_env()?;
+        let mut cache = load_cache(self.model, self.opts.no_cache)?;
+        let (to_run, cached_killed) = split_cached_sites(all_sites, &cache, self.opts.mutate_all);
+        let spec = ParallelMutateSpec {
+            root: &self.model.root,
+            test_cmd: &test_cmd,
+            timeout,
+            max_jobs: self.opts.jobs.unwrap_or(self.cfg.mutate.max_jobs),
+            no_cache: self.opts.no_cache,
+        };
+        let results = run_mutants_parallel(&spec, to_run)?;
+        let base_dir = worker_base_dir(&self.model.root, self.opts.no_cache);
+        let _ = std::fs::remove_dir_all(base_dir);
+        let mut res = summarize_results(
+            results,
+            &mut cache,
+            (total_sites, cached_killed, skipped_uncovered),
+        );
+        if !self.opts.no_cache {
+            cache.save(&self.model.root)?;
+        }
+        res.notes = vec![format_score_note(&res)];
+        Ok(res)
+    }
+
+    fn resolve_campaign_env(&self) -> Result<(String, std::time::Duration)> {
         let explicit = self.opts.test_command.as_deref().or(self
             .cfg
             .mutate
@@ -164,26 +192,7 @@ impl MutateRunner<'_> {
             u64::from(self.cfg.mutate.timeout_multiplier),
             self.cfg.mutate.min_timeout_secs,
         )?;
-        let mut cache = load_cache(self.model, self.opts.no_cache)?;
-        let (to_run, cached_killed) = split_cached_sites(all_sites, &cache, self.opts.mutate_all);
-        let spec = ParallelMutateSpec {
-            root: &self.model.root,
-            test_cmd: &test_cmd,
-            timeout,
-            max_jobs: self.opts.jobs.unwrap_or(self.cfg.mutate.max_jobs),
-        };
-        let results = run_mutants_parallel(&spec, to_run)?;
-        let _ = std::fs::remove_dir(self.model.root.join(".codeknife").join("workers"));
-        let mut res = summarize_results(
-            results,
-            &mut cache,
-            (total_sites, cached_killed, skipped_uncovered),
-        );
-        if !self.opts.no_cache {
-            cache.save(&self.model.root)?;
-        }
-        res.notes = vec![format_score_note(&res)];
-        Ok(res)
+        Ok((test_cmd, timeout))
     }
 }
 
@@ -262,10 +271,10 @@ fn summarize_results(
     (total_sites, cached_killed, skipped_uncovered): (usize, usize, usize),
 ) -> MutateResult {
     let mut findings = Vec::new();
-    let (mut killed, mut survived) = (0usize, 0usize);
+    let (mut killed, mut survived, mut unviable) = (0usize, 0usize, 0usize);
     let executed = results.len();
     for (key, site, sha, outcome) in results {
-        cache.entries.insert(
+        cache.record(
             key,
             CachedMutant {
                 fn_symbol: site.fn_symbol.clone(),
@@ -275,6 +284,7 @@ fn summarize_results(
         );
         match outcome {
             MutantOutcome::Killed | MutantOutcome::Timeout => killed += 1,
+            MutantOutcome::Unviable => unviable += 1,
             MutantOutcome::Survived => {
                 survived += 1;
                 findings.push(survivor_finding(&site));
@@ -287,6 +297,7 @@ fn summarize_results(
         executed,
         killed,
         survived,
+        unviable,
         cached_killed,
         skipped_uncovered,
         notes: Vec::new(),
@@ -322,8 +333,8 @@ fn format_score_note(res: &MutateResult) -> String {
         (total_killed as f64 / denom as f64) * 100.0
     };
     format!(
-        "mutation score: {pct:.1}% ({} killed, {} cached, {} survived, {} uncovered skipped)",
-        res.killed, res.cached_killed, res.survived, res.skipped_uncovered
+        "mutation score: {pct:.1}% ({} killed, {} cached, {} survived, {} unviable, {} uncovered skipped)",
+        res.killed, res.cached_killed, res.survived, res.unviable, res.skipped_uncovered
     )
 }
 
@@ -411,5 +422,46 @@ mod tests {
             res.survived >= 1,
             "age >= 18 -> age > 18 survives when 18 is untested"
         );
+    }
+
+    #[test]
+    fn no_cache_skips_dot_codeknife_classifies_compile_errors_and_avoids_ts_in_js() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("calc.js"),
+            "export function add(a, b) {\n  if (a > 0) {\n    return a + b;\n  }\n  return b;\n}\n",
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let model = build_code_model(dir.path(), &cfg).unwrap();
+        let res = analyze(
+            &model,
+            &cfg,
+            None,
+            &MutateOptions {
+                test_command: Some("true".into()),
+                no_cache: true,
+                jobs: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!dir.path().join(".codeknife").exists());
+        assert!(res.total_sites >= 1);
+
+        let sf = &model.files[0];
+        let tree = parse_source(sf.language, &sf.path, &sf.source).unwrap();
+        let sites = adapter_for(sf.language).mutation_sites(sf, &tree, &model.items);
+        assert!(
+            sites.iter().all(|s| !s.replacement.contains("as any")),
+            "JS sites must never emit TypeScript `as any`: {:?}",
+            sites
+        );
+        assert!(crate::worker::is_compile_or_syntax_error(
+            "error[E0308]: mismatched types"
+        ));
+        assert!(!crate::worker::is_compile_or_syntax_error(
+            "FAILED. 1 assertion failed"
+        ));
     }
 }

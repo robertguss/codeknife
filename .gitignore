@@ -2,4 +2,5 @@
 .codeknife/
 *.html
 !tests/fixtures/**/*.html
+!crates/codeknife-map/src/template.html
 .DS_Store

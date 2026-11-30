@@ -9,7 +9,6 @@ description = "CodeKnife component: codeknife-clones"
 [dependencies]
 anyhow.workspace = true
 codeknife-core.workspace = true
-rayon.workspace = true
 serde.workspace = true
 xxhash-rust.workspace = true
 

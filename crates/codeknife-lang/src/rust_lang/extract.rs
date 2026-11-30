@@ -11,7 +11,9 @@ use crate::shared_extract::{
 };
 use crate::types::{ExtractedImport, ExtractedItem, ExtractedRef};
 
-use super::body::{collect_mod_decls, collect_rust_refs_and_fields, extract_rust_params};
+use super::body::{
+    collect_mod_decls, collect_rust_refs_and_fields, expand_rust_use_paths, extract_rust_params,
+};
 
 #[derive(Clone, Copy, Default)]
 pub struct WalkScope<'a> {
@@ -78,11 +80,12 @@ impl RustExtractor<'_> {
             return;
         };
         match node.child_by_field_name("body") {
-            None => self.acc.imports.push(ExtractedImport {
+            None if !scope.in_test_mod => self.acc.imports.push(ExtractedImport {
                 raw_path: name,
                 line: node.start_position().row + 1,
                 is_external: false,
             }),
+            None => {}
             Some(body) => self.visit_children(body, scope),
         }
     }
@@ -91,15 +94,15 @@ impl RustExtractor<'_> {
         let Ok(txt) = node.utf8_text(self.src) else {
             return;
         };
-        let raw = txt
-            .trim()
-            .trim_start_matches("pub ")
-            .trim_start_matches("use ")
-            .trim_end_matches(';')
-            .trim();
         let line = node.start_position().row + 1;
-        let root_crate = raw.split("::").next().unwrap_or(raw).to_string();
-        let is_local_mod = declared_mods.contains(&root_crate);
+        for raw in expand_rust_use_paths(txt) {
+            self.push_expanded_use(&raw, line, declared_mods);
+        }
+    }
+
+    fn push_expanded_use(&mut self, raw: &str, line: usize, declared_mods: &HashSet<String>) {
+        let root_crate = raw.split("::").next().unwrap_or(raw);
+        let is_local_mod = declared_mods.contains(root_crate);
         let is_internal = raw.starts_with("crate::")
             || raw.starts_with("super::")
             || raw.starts_with("self::")
@@ -115,11 +118,11 @@ impl RustExtractor<'_> {
                 is_external: false,
             });
         } else if !matches!(
-            root_crate.as_str(),
+            root_crate,
             "std" | "core" | "alloc" | "crate" | "super" | "self"
         ) {
             self.acc.imports.push(ExtractedImport {
-                raw_path: root_crate,
+                raw_path: raw.to_string(),
                 line,
                 is_external: true,
             });
@@ -243,6 +246,9 @@ impl RustExtractor<'_> {
             .is_ok_and(|t| t.trim_start().contains("async fn "));
         item.is_entrypoint = is_rust_entrypoint(&name, attrs);
         item.params = extract_rust_params(node, self.src);
+        if scope.owner_type.is_some() {
+            item.is_mutating_method = has_mut_self_param(node, self.src);
+        }
         if let Some(body) = node.child_by_field_name("body") {
             self.populate_rust_body(body, &mut item, item_idx, (scope, has_test_attr, attrs));
         }
@@ -343,4 +349,16 @@ fn rust_visibility(node: Node<'_>, src: &[u8]) -> Visibility {
         }
     }
     Visibility::Private
+}
+
+fn has_mut_self_param(node: Node<'_>, src: &[u8]) -> bool {
+    let Some(plist) = node.child_by_field_name("parameters") else {
+        return false;
+    };
+    let mut cursor = plist.walk();
+    plist.named_children(&mut cursor).any(|c| {
+        c.kind() == "self_parameter"
+            && c.utf8_text(src)
+                .is_ok_and(|t| t.contains("mut self") || t.contains("mut\tself"))
+    })
 }

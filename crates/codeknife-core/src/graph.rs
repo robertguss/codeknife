@@ -285,7 +285,7 @@ fn is_qual_prefix(parent: &str, child: &str) -> bool {
 }
 
 fn compute_module_cycles(model: &CodeModel) -> Vec<Vec<NodeId>> {
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); model.tree.nodes.len()];
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); model.tree.len()];
     for edge in &model.imports {
         record_mod_edge(&model.tree, edge.from_module, edge.to_module, &mut adj);
     }
@@ -368,6 +368,7 @@ mod tests {
             is_async: false,
             is_test: false,
             is_entrypoint: false,
+            is_mutating_method: false,
             start_line: 1,
             end_line: 5,
             start_byte: 0,
@@ -427,6 +428,7 @@ mod tests {
             is_async: false,
             is_test: false,
             is_entrypoint: false,
+            is_mutating_method: false,
             start_line: 1,
             end_line: 10,
             start_byte: 0,

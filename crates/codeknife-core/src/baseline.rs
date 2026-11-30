@@ -20,15 +20,24 @@ pub struct BaselineKey {
 impl BaselineKey {
     #[must_use]
     pub fn from_finding(f: &Finding) -> Self {
+        let symbol = f.location.symbol.clone().unwrap_or_else(|| {
+            let src = format!("{}\t{}", f.rule, f.message);
+            let hex = crate::hash::xxh3_hex(src.as_bytes());
+            format!("h:{}", &hex[..12.min(hex.len())])
+        });
         Self {
             rule: f.rule.clone(),
             file: f.location.file.clone(),
-            symbol: f
-                .location
-                .symbol
-                .clone()
-                .unwrap_or_else(|| format!("line:{}", f.location.start_line)),
+            symbol,
         }
+    }
+
+    fn legacy_line_key(f: &Finding) -> Option<Self> {
+        f.location.symbol.is_none().then(|| Self {
+            rule: f.rule.clone(),
+            file: f.location.file.clone(),
+            symbol: format!("line:{}", f.location.start_line),
+        })
     }
 }
 
@@ -109,9 +118,16 @@ impl Baseline {
                 continue;
             }
             let key = BaselineKey::from_finding(f);
-            let val = f.metric_value.map(|v| v.ceil() as u64).unwrap_or(1).max(1);
-            let cur = entries.entry(key).or_insert(0);
-            *cur = (*cur).max(val);
+            match f.metric_value {
+                Some(v) => {
+                    let val = v.max(1.0).ceil() as u64;
+                    let cur = entries.entry(key).or_insert(0);
+                    *cur = (*cur).max(val);
+                }
+                None => {
+                    *entries.entry(key).or_insert(0) += 1;
+                }
+            }
         }
         Self { entries }
     }
@@ -121,21 +137,72 @@ impl Baseline {
     pub fn filter_regressions(&self, findings: &[Finding]) -> (Vec<Finding>, usize) {
         let mut regressions = Vec::new();
         let mut baselined = 0usize;
+        let mut seen_counts: BTreeMap<BaselineKey, u64> = BTreeMap::new();
         for f in findings {
             if f.severity == Severity::Info {
                 regressions.push(f.clone());
                 continue;
             }
-            let key = BaselineKey::from_finding(f);
-            let current_val = f.metric_value.map(|v| v.ceil() as u64).unwrap_or(1).max(1);
-            match self.entries.get(&key) {
-                Some(&limit) if current_val <= limit => {
-                    baselined += 1;
-                }
-                _ => regressions.push(f.clone()),
+            if self.is_within_baseline(f, &mut seen_counts) {
+                baselined += 1;
+            } else {
+                regressions.push(f.clone());
             }
         }
         (regressions, baselined)
+    }
+
+    fn is_within_baseline(
+        &self,
+        f: &Finding,
+        seen_counts: &mut BTreeMap<BaselineKey, u64>,
+    ) -> bool {
+        let key = BaselineKey::from_finding(f);
+        let resolved_key = if self.entries.contains_key(&key) {
+            Some(key)
+        } else {
+            BaselineKey::legacy_line_key(f).filter(|lk| self.entries.contains_key(lk))
+        };
+        let Some(k) = resolved_key else {
+            return false;
+        };
+        let Some(&limit) = self.entries.get(&k) else {
+            return false;
+        };
+        match f.metric_value {
+            Some(v) => (v.max(1.0).ceil() as u64) <= limit,
+            None => {
+                let count = seen_counts.entry(k).or_insert(0);
+                *count += 1;
+                *count <= limit
+            }
+        }
+    }
+
+    /// Returns the number of tracked baseline entries.
+    #[must_use]
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Compares `self` (older baseline) against `newer` and reports any added or grown entries.
+    #[must_use]
+    pub fn diff_loosenings(&self, newer: &Self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (key, new_val) in &newer.entries {
+            match self.entries.get(key) {
+                None => out.push(format!(
+                    "{BASELINE_FILE}: added new entry `{} {} {}` ({new_val})",
+                    key.rule, key.file, key.symbol
+                )),
+                Some(old_val) if new_val > old_val => out.push(format!(
+                    "{BASELINE_FILE}: grew `{} {} {}` from {old_val} to {new_val}",
+                    key.rule, key.file, key.symbol
+                )),
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Shrink-only prune: drops resolved findings and lowers values that improved, never raising limits.
@@ -265,5 +332,34 @@ mod tests {
         assert_eq!(merged.entries.get(&k1), Some(&80));
         assert_eq!(merged.entries.get(&k2), None);
         assert_eq!(merged.entries.get(&k3), Some(&20));
+    }
+
+    #[test]
+    fn counts_duplicate_findings_and_survives_line_shifts() {
+        let f_line10 = Finding::new(
+            "CK_SLOP_EMPTY_CATCH",
+            Blade::Slop,
+            Severity::Error,
+            Span::lines("src/handler.ts", 10, 12),
+        )
+        .with_advice("empty catch silently swallows errors", "handle it");
+
+        let baseline = Baseline::from_findings(std::slice::from_ref(&f_line10));
+
+        let shifted = Finding::new(
+            "CK_SLOP_EMPTY_CATCH",
+            Blade::Slop,
+            Severity::Error,
+            Span::lines("src/handler.ts", 34, 36),
+        )
+        .with_advice("empty catch silently swallows errors", "handle it");
+        let (reg_shifted, baselined) = baseline.filter_regressions(std::slice::from_ref(&shifted));
+        assert!(reg_shifted.is_empty());
+        assert_eq!(baselined, 1);
+
+        let second_copy = shifted.clone();
+        let (reg_two, base_two) = baseline.filter_regressions(&[shifted, second_copy]);
+        assert_eq!(base_two, 1);
+        assert_eq!(reg_two.len(), 1);
     }
 }

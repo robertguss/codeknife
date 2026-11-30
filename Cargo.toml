@@ -16,6 +16,8 @@ members = [
     "crates/codeknife-blast",
     "crates/codeknife-deps",
     "crates/codeknife-docs",
+    "crates/codeknife-fix",
+    "crates/codeknife-intel",
     "crates/codeknife-map",
     "crates/codeknife-cli",
 ]
@@ -26,7 +28,6 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/robertguss/codeknife"
-homepage = "https://github.com/robertguss/codeknife"
 authors = ["Robert Guss"]
 
 [workspace.dependencies]
@@ -45,6 +46,8 @@ codeknife-churn = { path = "crates/codeknife-churn" }
 codeknife-blast = { path = "crates/codeknife-blast" }
 codeknife-deps = { path = "crates/codeknife-deps" }
 codeknife-docs = { path = "crates/codeknife-docs" }
+codeknife-fix = { path = "crates/codeknife-fix" }
+codeknife-intel = { path = "crates/codeknife-intel" }
 codeknife-map = { path = "crates/codeknife-map" }
 
 anyhow = "1.0"

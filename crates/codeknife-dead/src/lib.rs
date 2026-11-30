@@ -1,5 +1,6 @@
 //! Blade 4: Whole-repo reachability, dead symbols/files, test-only prod code, 1-caller wrappers, and single-impl traits.
 
+mod edits;
 mod reach;
 mod tokens;
 
@@ -8,9 +9,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use anyhow::Result;
 use codeknife_core::finding::{Blade, Finding, Severity, Span, TextEdit};
 use codeknife_core::graph::Graph;
-use codeknife_core::model::{CodeModel, Item, ItemId, ItemKind, RefKind, Visibility};
+use codeknife_core::model::{CodeModel, Item, ItemId, ItemKind, Language, RefKind, Visibility};
 use codeknife_lang::parse_source;
 
+use self::edits::expand_item_deletion_span;
 use self::reach::{bfs_reachable, check_orphan_files};
 use self::tokens::is_referenced_as_value_token;
 
@@ -25,6 +27,34 @@ pub struct DeadResult {
     pub findings: Vec<Finding>,
     pub files_modified: usize,
     pub notes: Vec<String>,
+}
+
+/// Plans byte-span deletions for strictly private unreachable functions across `model`.
+#[must_use]
+pub fn plan_dead_edits(
+    model: &CodeModel,
+    graph: &Graph,
+    changed_files: Option<&BTreeSet<String>>,
+) -> Vec<TextEdit> {
+    let _ = graph;
+    let non_test_reach = bfs_reachable(model, false);
+    let test_reach = bfs_reachable(model, true);
+    let mut analyzer = DeadAnalyzer {
+        model,
+        changed_files,
+        non_test_reach: &non_test_reach,
+        test_reach: &test_reach,
+        findings: Vec::new(),
+        fix_edits: HashMap::new(),
+    };
+    analyzer.check_unreachable_symbols();
+    let mut out: Vec<TextEdit> = analyzer.fix_edits.into_values().flatten().collect();
+    out.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.start_byte.cmp(&b.start_byte))
+    });
+    out
 }
 
 /// Analyzes dead code, test-only production helpers, 1-caller wrappers, and single-impl traits.
@@ -111,13 +141,14 @@ impl DeadAnalyzer<'_> {
         let is_private_fn =
             item.visibility == Visibility::Private && item.kind == ItemKind::Function;
         if is_private_fn {
+            let (start_byte, end_byte) = expand_item_deletion_span(file, item);
             self.fix_edits
                 .entry(file.path.clone())
                 .or_default()
                 .push(TextEdit {
                     file: file.path.clone(),
-                    start_byte: item.start_byte,
-                    end_byte: item.end_byte,
+                    start_byte,
+                    end_byte,
                     replacement: String::new(),
                 });
         }
@@ -182,7 +213,7 @@ impl DeadAnalyzer<'_> {
                 continue;
             }
             let count = impls_per_trait.get(&item.name).copied().unwrap_or(0);
-            if count <= 1 {
+            if single_impl_trait_suspect(file.language, count) {
                 let span = Span::lines(&file.path, item.start_line, item.end_line)
                     .with_symbol(item.qual_name.clone());
                 self.findings.push(
@@ -219,6 +250,14 @@ impl DeadAnalyzer<'_> {
             ));
         }
         res
+    }
+}
+
+fn single_impl_trait_suspect(lang: Language, count: usize) -> bool {
+    match lang {
+        Language::Go => false,
+        Language::TypeScript | Language::JavaScript => count == 1,
+        Language::Rust | Language::Python => count <= 1,
     }
 }
 
@@ -381,6 +420,129 @@ fn check_helper() {
         assert!(
             !res.findings.iter().any(|f| f.rule == "CK_DEAD_SYMBOL"),
             "qualified submodule call & super const must not be flagged dead: {:?}",
+            res.findings
+        );
+    }
+
+    #[test]
+    fn fix_write_removes_attached_docs_attributes_decorators_and_spares_ffi_entrypoints() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("rs/src")).unwrap();
+        std::fs::write(
+            root.join("rs/Cargo.toml"),
+            "[package]\nname=\"deadfix\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("rs/src/lib.rs"),
+            r#"pub fn active() -> i32 { 1 }
+
+/// Unused helper docs
+#[inline]
+#[must_use]
+fn dead_with_attrs() -> i32 {
+    42
+}
+
+#[no_mangle]
+extern "C" fn exported_cb() -> i32 {
+    7
+}
+"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join("py")).unwrap();
+        std::fs::write(
+            root.join("py/util.py"),
+            "from functools import lru_cache\n\ndef live():\n    return 1\n\n@lru_cache\ndef _dead_top():\n    return 3\n",
+        )
+        .unwrap();
+
+        let cfg = Config::default();
+        let model = build_code_model(root, &cfg).unwrap();
+        let graph = Graph::build(&model);
+        let res = analyze(
+            &model,
+            &graph,
+            None,
+            DeadOptions {
+                fix: true,
+                write: true,
+            },
+        )
+        .unwrap();
+
+        assert!(
+            !res.findings
+                .iter()
+                .any(|f| f.message.contains("exported_cb")),
+            "#[no_mangle] FFI callback must not be flagged dead: {:?}",
+            res.findings
+        );
+
+        let rs_after = std::fs::read_to_string(root.join("rs/src/lib.rs")).unwrap();
+        assert!(!rs_after.contains("dead_with_attrs"));
+        assert!(!rs_after.contains("Unused helper docs"));
+        assert!(!rs_after.contains("#[inline]"));
+        assert!(!rs_after.contains("#[must_use]"));
+        assert!(rs_after.contains("exported_cb"));
+
+        let py_after = std::fs::read_to_string(root.join("py/util.py")).unwrap();
+        assert!(!py_after.contains("_dead_top"));
+        assert!(!py_after.contains("@lru_cache"));
+        assert!(py_after.contains("def live()"));
+    }
+    #[test]
+    fn single_impl_trait_respects_language_semantics() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("go.mod"), "module example.com/traits\ngo 1.22\n").unwrap();
+        std::fs::write(
+            root.join("src/foo.go"),
+            "package src\ntype foo interface { Run() int }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/types.ts"),
+            "interface Props { a: string }\ninterface Svc { run(): void }\nclass Impl implements Svc { run(): void {} }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname=\"traitsem\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "trait Foo { fn run(&self) -> i32; }\n",
+        )
+        .unwrap();
+
+        let cfg = Config::default();
+        let model = build_code_model(root, &cfg).unwrap();
+        let graph = Graph::build(&model);
+        let res = analyze(&model, &graph, None, DeadOptions::default()).unwrap();
+        assert!(
+            !res.findings.iter().any(|f| f.message.contains("`foo`")),
+            "{:?}",
+            res.findings
+        );
+        assert!(
+            !res.findings.iter().any(|f| f.message.contains("`Props`")),
+            "{:?}",
+            res.findings
+        );
+        assert!(
+            res.findings.iter().any(|f| f.message.contains("`Svc`")),
+            "{:?}",
+            res.findings
+        );
+        assert!(
+            res.findings.iter().any(|f| f.message.contains("`Foo`")),
+            "{:?}",
             res.findings
         );
     }

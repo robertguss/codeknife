@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>CodeKnife Garden Map</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-2: #1f2630;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --yellow: #d29922;
+    --red: #f85149;
+    --purple: #bc8cff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 18px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { font-weight: 700; font-size: 16px; display: flex; align-items: center; gap: 10px; }
+  .repo-pill { font-size: 12px; color: var(--accent); background: rgba(88,166,255,0.12); padding: 3px 9px; border-radius: 999px; border: 1px solid rgba(88,166,255,0.3); }
+  .kpis { display: flex; flex-wrap: wrap; gap: 8px; }
+  .kpi {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+  }
+  .kpi b { font-size: 13px; margin-left: 4px; }
+  .kpi.err b { color: var(--red); }
+  .kpi.warn b { color: var(--yellow); }
+  .kpi.ok b { color: var(--green); }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 18px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .tabs { display: flex; gap: 6px; }
+  .tab {
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 12px;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  .tab.active { background: var(--accent); color: #0b1117; border-color: var(--accent); font-weight: 600; }
+  .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  input[type="search"], select {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 13px;
+  }
+  label.toggle { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 5px; cursor: pointer; }
+  main { flex: 1; display: flex; min-height: 0; }
+  .stage { flex: 1; position: relative; overflow: auto; padding: 14px; }
+  aside.drawer {
+    width: 340px;
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    padding: 14px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .drawer h3 { margin: 0; font-size: 15px; word-break: break-word; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .metric-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .mcard { background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-size: 12px; }
+  .mcard .val { font-size: 15px; font-weight: 700; margin-top: 2px; }
+  .finding-item {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--yellow);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .finding-item.sev-error { border-left-color: var(--red); }
+  .finding-item.sev-info { border-left-color: var(--accent); }
+  .finding-rule { font-weight: 700; font-family: ui-monospace, monospace; font-size: 11px; }
+  svg#graph-svg { width: 100%; height: 100%; min-height: 460px; background: radial-gradient(circle at center, #131922 0%, #0d1117 100%); border: 1px solid var(--border); border-radius: 8px; cursor: grab; }
+  .heatmap-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+  .tile {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .tile:hover { border-color: var(--accent); }
+  .tile-path { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; font-weight: 600; }
+  .tile-meta { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+  table.clones { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.clones th, table.clones td { border-bottom: 1px solid var(--border); padding: 8px 10px; text-align: left; vertical-align: top; }
+  table.clones th { color: var(--muted); background: var(--panel); position: sticky; top: 0; }
+  .hidden { display: none !important; }
+  .legend { position: absolute; bottom: 24px; left: 24px; background: rgba(22,27,34,0.92); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 11px; display: flex; gap: 12px; pointer-events: none; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>CodeKnife Garden Map</span>
+    <span id="repo-name" class="repo-pill"></span>
+  </div>
+  <div id="kpi-strip" class="kpis"></div>
+</header>
+<div class="toolbar">
+  <div class="tabs">
+    <button class="tab active" data-tab="graph">Module Graph</button>
+    <button class="tab" data-tab="heatmap">File Heatmap</button>
+    <button class="tab" data-tab="clones">Clone Clusters</button>
+  </div>
+  <div class="controls">
+    <input id="search-input" type="search" placeholder="Filter modules, files, clones..." />
+    <label class="toggle"><input id="violations-only" type="checkbox" /> Violations / Cycles only</label>
+    <select id="heatmap-metric" class="hidden">
+      <option value="crap_max">Metric: Max CRAP</option>
+      <option value="churn">Metric: Churn Commits</option>
+      <option value="findings_count">Metric: Findings Count</option>
+      <option value="suppressions">Metric: Suppressions</option>
+      <option value="mutants_survived">Metric: Mutants Survived</option>
+    </select>
+  </div>
+</div>
+<main>
+  <section class="stage">
+    <div id="view-graph" style="height:100%;position:relative;">
+      <svg id="graph-svg" viewBox="0 0 1000 700"></svg>
+      <div class="legend">
+        <span><i class="dot" style="background:#3fb950"></i>Healthy</span>
+        <span><i class="dot" style="background:#d29922"></i>Findings</span>
+        <span><i class="dot" style="background:#f85149"></i>Cycle / Violation</span>
+        <span><i class="dot" style="background:#3fb950;border:1px dashed #fff"></i>Proposal Resolved</span>
+      </div>
+    </div>
+    <div id="view-heatmap" class="hidden"></div>
+    <div id="view-clones" class="hidden"></div>
+  </section>
+  <aside class="drawer" id="inspector">
+    <h3>Module Inspector</h3>
+    <div class="muted">Click any module node or file tile to inspect architecture depth, CRAP, churn, mutants, and top findings.</div>
+  </aside>
+</main>
+<script>
+const DATA = __CODEKNIFE_DATA__;
+
+(function init() {
+  document.getElementById("repo-name").textContent = DATA.repo_name || "repository";
+  renderKpis();
+  wireControls();
+  renderCurrentView();
+  if (DATA.nodes && DATA.nodes.length > 0) {
+    showNodeInspector(DATA.nodes[0]);
+  }
+})();
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function renderKpis() {
+  const strip = document.getElementById("kpi-strip");
+  strip.textContent = "";
+  const cycleCount = (DATA.nodes || []).filter(n => n.cycles).length;
+  const redArrows = (DATA.edges || []).filter(e => e.violated_rule || e.in_cycle).length;
+  const items = [
+    ["Health", (DATA.health_score || 0).toFixed(1) + " (" + (DATA.health_grade || "A+") + ")", (DATA.health_score || 0) >= 85 ? "ok" : ((DATA.health_score || 0) >= 70 ? "warn" : "err")],
+    ["Files", DATA.total_files || 0, ""],
+    ["Functions", DATA.total_functions || 0, ""],
+    ["Errors", DATA.errors || 0, (DATA.errors || 0) > 0 ? "err" : "ok"],
+    ["Warnings", DATA.warnings || 0, (DATA.warnings || 0) > 0 ? "warn" : "ok"],
+    ["Cycles", cycleCount, cycleCount > 0 ? "err" : "ok"],
+    ["Red Arrows", redArrows, redArrows > 0 ? "err" : "ok"]
+  ];
+  if (DATA.proposal) {
+    items.push(["Proposal Resolved", DATA.proposal.resolved_violations, "ok"]);
+    items.push(["Proposal New", DATA.proposal.new_violations, DATA.proposal.new_violations > 0 ? "err" : "ok"]);
+  }
+  for (const [label, val, cls] of items) {
+    const box = el("div", "kpi " + cls);
+    box.appendChild(el("span", "", label + ":"));
+    box.appendChild(el("b", "", val));
+    strip.appendChild(box);
+  }
+}
+
+let activeTab = "graph";
+let pan = { x: 0, y: 0, scale: 1 };
+
+function wireControls() {
+  document.querySelectorAll(".tab").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      activeTab = btn.dataset.tab;
+      document.getElementById("view-graph").classList.toggle("hidden", activeTab !== "graph");
+      document.getElementById("view-heatmap").classList.toggle("hidden", activeTab !== "heatmap");
+      document.getElementById("view-clones").classList.toggle("hidden", activeTab !== "clones");
+      document.getElementById("heatmap-metric").classList.toggle("hidden", activeTab !== "heatmap");
+      renderCurrentView();
+    });
+  });
+  document.getElementById("search-input").addEventListener("input", renderCurrentView);
+  document.getElementById("violations-only").addEventListener("change", renderCurrentView);
+  document.getElementById("heatmap-metric").addEventListener("change", renderCurrentView);
+  wireSvgPanZoom();
+}
+
+function wireSvgPanZoom() {
+  const svg = document.getElementById("graph-svg");
+  let dragging = false, sx = 0, sy = 0;
+  svg.addEventListener("mousedown", e => { dragging = true; sx = e.clientX; sy = e.clientY; svg.style.cursor = "grabbing"; });
+  window.addEventListener("mouseup", () => { dragging = false; svg.style.cursor = "grab"; });
+  window.addEventListener("mousemove", e => {
+    if (!dragging) return;
+    pan.x += (e.clientX - sx) / pan.scale;
+    pan.y += (e.clientY - sy) / pan.scale;
+    sx = e.clientX; sy = e.clientY;
+    applyViewBox();
+  });
+  svg.addEventListener("wheel", e => {
+    e.preventDefault();
+    const factor = e.deltaY > 0 ? 1.12 : 0.89;
+    pan.scale = Math.min(4, Math.max(0.3, pan.scale * factor));
+    applyViewBox();
+  }, { passive: false });
+}
+
+function applyViewBox() {
+  const svg = document.getElementById("graph-svg");
+  const w = 1000 * pan.scale;
+  const h = 700 * pan.scale;
+  const x = (1000 - w) / 2 - pan.x;
+  const y = (700 - h) / 2 - pan.y;
+  svg.setAttribute("viewBox", x + " " + y + " " + w + " " + h);
+}
+
+function renderCurrentView() {
+  if (activeTab === "graph") renderGraph();
+  else if (activeTab === "heatmap") renderHeatmap();
+  else renderClones();
+}
+
+function renderGraph() {
+  const svg = document.getElementById("graph-svg");
+  svg.textContent = "";
+  const query = document.getElementById("search-input").value.trim().toLowerCase();
+  const violOnly = document.getElementById("violations-only").checked;
+
+  const defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
+  const markers = [
+    ["arrow-normal", "#484f58"],
+    ["arrow-bad", "#f85149"],
+    ["arrow-resolved", "#3fb950"]
+  ];
+  for (const [id, color] of markers) {
+    const m = document.createElementNS("http://www.w3.org/2000/svg", "marker");
+    m.setAttribute("id", id);
+    m.setAttribute("viewBox", "0 0 10 10");
+    m.setAttribute("refX", "10");
+    m.setAttribute("refY", "5");
+    m.setAttribute("markerWidth", "6");
+    m.setAttribute("markerHeight", "6");
+    m.setAttribute("orient", "auto-start-reverse");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", "M 0 1 L 10 5 L 0 9 z");
+    path.setAttribute("fill", color);
+    m.appendChild(path);
+    defs.appendChild(m);
+  }
+  svg.appendChild(defs);
+
+  const nodes = (DATA.nodes || []).filter(n => {
+    const matchText = !query || n.id.toLowerCase().includes(query) || n.label.toLowerCase().includes(query);
+    const matchViol = !violOnly || n.cycles || n.findings > 0;
+    return matchText && matchViol;
+  });
+  const edges = (DATA.edges || []).filter(e => {
+    if (violOnly && !e.violated_rule && !e.in_cycle && e.proposal_status !== "new") return false;
+    return nodes.some(n => n.id === e.from) && nodes.some(n => n.id === e.to);
+  });
+
+  const pos = new Map();
+  const cx = 500, cy = 350;
+  const rx = 380, ry = 250;
+  nodes.forEach((n, idx) => {
+    const angle = (idx / Math.max(1, nodes.length)) * Math.PI * 2 - Math.PI / 2;
+    const ring = nodes.length > 16 && idx % 2 === 1 ? 0.65 : 1.0;
+    pos.set(n.id, {
+      x: cx + Math.cos(angle) * rx * ring,
+      y: cy + Math.sin(angle) * ry * ring
+    });
+  });
+
+  for (const e of edges) {
+    const p1 = pos.get(e.from), p2 = pos.get(e.to);
+    if (!p1 || !p2) continue;
+    const isBad = Boolean(e.violated_rule || e.in_cycle || e.proposal_status === "new");
+    const isResolved = e.proposal_status === "resolved";
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+    line.setAttribute("x1", p1.x);
+    line.setAttribute("y1", p1.y);
+    line.setAttribute("x2", p2.x);
+    line.setAttribute("y2", p2.y);
+    line.setAttribute("stroke", isResolved ? "#3fb950" : (isBad ? "#f85149" : "#3b434d"));
+    line.setAttribute("stroke-width", isBad ? "2.2" : "1.2");
+    if (isResolved) line.setAttribute("stroke-dasharray", "5,4");
+    line.setAttribute("marker-end", "url(#" + (isResolved ? "arrow-resolved" : (isBad ? "arrow-bad" : "arrow-normal")) + ")");
+    const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
+    title.textContent = e.from + " -> " + e.to + " (" + e.count + " imports)" + (e.violated_rule ? " | " + e.violated_rule : "");
+    line.appendChild(title);
+    svg.appendChild(line);
+  }
+
+  for (const n of nodes) {
+    const p = pos.get(n.id);
+    const r = Math.min(34, Math.max(12, 10 + Math.sqrt(n.loc || 20) * 0.8));
+    const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    g.style.cursor = "pointer";
+    const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    c.setAttribute("cx", p.x);
+    c.setAttribute("cy", p.y);
+    c.setAttribute("r", r);
+    const fill = n.cycles ? "#4b1f24" : (n.findings > 0 ? "#3b2e13" : "#153221");
+    const stroke = n.cycles ? "#f85149" : (n.findings > 0 ? "#d29922" : "#3fb950");
+    c.setAttribute("fill", fill);
+    c.setAttribute("stroke", stroke);
+    c.setAttribute("stroke-width", "2");
+    const lbl = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    lbl.setAttribute("x", p.x);
+    lbl.setAttribute("y", p.y + r + 13);
+    lbl.setAttribute("text-anchor", "middle");
+    lbl.setAttribute("fill", "#e6edf3");
+    lbl.setAttribute("font-size", "11");
+    lbl.textContent = n.label;
+    g.appendChild(c);
+    g.appendChild(lbl);
+    g.addEventListener("click", () => showNodeInspector(n));
+    svg.appendChild(g);
+  }
+}
+
+function renderHeatmap() {
+  const root = document.getElementById("view-heatmap");
+  root.textContent = "";
+  const query = document.getElementById("search-input").value.trim().toLowerCase();
+  const violOnly = document.getElementById("violations-only").checked;
+  const metric = document.getElementById("heatmap-metric").value;
+  const grid = el("div", "heatmap-grid");
+
+  const files = (DATA.files || [])
+    .filter(f => (!query || f.path.toLowerCase().includes(query) || f.module.toLowerCase().includes(query)) && (!violOnly || f.findings_count > 0))
+    .slice()
+    .sort((a, b) => (b[metric] || 0) - (a[metric] || 0));
+
+  for (const f of files) {
+    const val = f[metric] || 0;
+    const tile = el("div", "tile");
+    if (val >= 20 || f.findings_count >= 5) tile.style.borderLeft = "4px solid #f85149";
+    else if (val > 0 || f.findings_count > 0) tile.style.borderLeft = "4px solid #d29922";
+    else tile.style.borderLeft = "4px solid #3fb950";
+    tile.appendChild(el("div", "tile-path", f.path));
+    const meta1 = el("div", "tile-meta");
+    meta1.appendChild(el("span", "", f.lines + " LOC"));
+    meta1.appendChild(el("span", "", "CRAP " + (f.crap_max || 0).toFixed(1)));
+    const meta2 = el("div", "tile-meta");
+    meta2.appendChild(el("span", "", "Churn " + f.churn));
+    meta2.appendChild(el("span", "", f.findings_count + " finding(s)"));
+    tile.appendChild(meta1);
+    tile.appendChild(meta2);
+    tile.addEventListener("click", () => {
+      const mod = (DATA.nodes || []).find(n => n.id === f.module);
+      if (mod) showNodeInspector(mod);
+    });
+    grid.appendChild(tile);
+  }
+  root.appendChild(grid);
+}
+
+function renderClones() {
+  const root = document.getElementById("view-clones");
+  root.textContent = "";
+  const query = document.getElementById("search-input").value.trim().toLowerCase();
+  const clusters = (DATA.clones || []).filter(c =>
+    !query || c.signature.toLowerCase().includes(query) || (c.locations || []).some(l => l.toLowerCase().includes(query))
+  );
+  if (clusters.length === 0) {
+    root.appendChild(el("div", "muted", "No clone clusters match the current filter."));
+    return;
+  }
+  const table = el("table", "clones");
+  const thead = document.createElement("thead");
+  const hr = document.createElement("tr");
+  ["Signature", "Similarity", "Copies", "Locations"].forEach(h => hr.appendChild(el("th", "", h)));
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  for (const c of clusters) {
+    const tr = document.createElement("tr");
+    tr.appendChild(el("td", "", c.signature));
+    tr.appendChild(el("td", "", ((c.similarity || 0) * 100).toFixed(0) + "%"));
+    tr.appendChild(el("td", "", (c.locations || []).length));
+    tr.appendChild(el("td", "", (c.locations || []).join(", ")));
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  root.appendChild(table);
+}
+
+function showNodeInspector(node) {
+  const box = document.getElementById("inspector");
+  box.textContent = "";
+  box.appendChild(el("h3", "", node.id));
+  box.appendChild(el("div", "muted", "dir: " + (node.dir_path || ".") + " | files: " + node.files + " | cycle: " + (node.cycles ? "YES" : "no")));
+
+  const grid = el("div", "metric-grid");
+  const stats = [
+    ["LOC", node.loc],
+    ["Findings", node.findings],
+    ["Max CRAP", (node.max_crap || 0).toFixed(1)],
+    ["Churn", node.churn_commits],
+    ["Depth Ratio", (node.depth_ratio || 0).toFixed(2)],
+    ["Suppressions", node.suppressions],
+    ["Mutants K/S", node.mutants_killed + " / " + node.mutants_survived],
+    ["Clone Hits", node.clone_hits]
+  ];
+  for (const [k, v] of stats) {
+    const c = el("div", "mcard");
+    c.appendChild(el("div", "muted", k));
+    c.appendChild(el("div", "val", v));
+    grid.appendChild(c);
+  }
+  box.appendChild(grid);
+
+  box.appendChild(el("div", "muted", "Top Findings (" + (node.top_findings || []).length + ")"));
+  for (const f of (node.top_findings || [])) {
+    const card = el("div", "finding-item sev-" + f.severity);
+    card.appendChild(el("div", "finding-rule", "[" + f.severity.toUpperCase() + "] " + f.rule + " (" + f.file + ":" + f.start_line + ")"));
+    card.appendChild(el("div", "", f.message));
+    card.appendChild(el("div", "muted", "Fix: " + f.fix_hint));
+    box.appendChild(card);
+  }
+}
+</script>
+</body>
+</html>

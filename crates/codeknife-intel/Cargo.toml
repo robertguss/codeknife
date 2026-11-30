@@ -1,0 +1,20 @@
+[package]
+name = "codeknife-intel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Cross-blade root-cause work orders, focused dossiers, and pre-write reuse oracle"
+
+[dependencies]
+anyhow.workspace = true
+codeknife-blast.workspace = true
+codeknife-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+codeknife-lang.workspace = true
+tempfile.workspace = true

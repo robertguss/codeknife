@@ -315,7 +315,6 @@ dependencies = [
  "codeknife-core",
  "codeknife-lang",
  "globset",
- "rayon",
  "serde",
  "tempfile",
  "toml",
@@ -328,7 +327,6 @@ dependencies = [
  "anyhow",
  "codeknife-core",
  "codeknife-lang",
- "rayon",
  "serde",
  "tempfile",
 ]
@@ -363,7 +361,9 @@ dependencies = [
  "codeknife-dead",
  "codeknife-deps",
  "codeknife-docs",
+ "codeknife-fix",
  "codeknife-format",
+ "codeknife-intel",
  "codeknife-lang",
  "codeknife-map",
  "codeknife-mutate",
@@ -387,7 +387,6 @@ dependencies = [
  "anyhow",
  "codeknife-core",
  "codeknife-lang",
- "rayon",
  "serde",
  "tempfile",
  "xxhash-rust",
@@ -415,8 +414,6 @@ dependencies = [
  "gix",
  "globset",
  "ignore",
- "rayon",
- "regex",
  "serde",
  "serde_json",
  "sha2",
@@ -446,8 +443,6 @@ dependencies = [
  "codeknife-core",
  "codeknife-lang",
  "ignore",
- "rayon",
- "regex",
  "serde",
  "serde_json",
  "tempfile",
@@ -463,10 +458,28 @@ dependencies = [
  "codeknife-core",
  "codeknife-lang",
  "ignore",
- "rayon",
  "regex",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "codeknife-fix"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "codeknife-blast",
+ "codeknife-comments",
+ "codeknife-core",
+ "codeknife-dead",
+ "codeknife-deps",
+ "codeknife-docs",
+ "codeknife-lang",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tree-sitter",
 ]
 
 [[package]]
@@ -476,6 +489,19 @@ dependencies = [
  "anyhow",
  "codeknife-core",
  "owo-colors",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "codeknife-intel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "codeknife-blast",
+ "codeknife-core",
+ "codeknife-lang",
  "serde",
  "serde_json",
  "tempfile",
@@ -538,8 +564,7 @@ dependencies = [
  "anyhow",
  "codeknife-core",
  "codeknife-lang",
- "rayon",
- "regex",
+ "ignore",
  "tempfile",
  "tree-sitter",
 ]
@@ -564,8 +589,6 @@ dependencies = [
  "anyhow",
  "codeknife-core",
  "codeknife-lang",
- "rayon",
- "regex",
  "serde",
  "serde_json",
  "tempfile",

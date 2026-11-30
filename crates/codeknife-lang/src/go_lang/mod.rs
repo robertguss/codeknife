@@ -40,6 +40,8 @@ impl LanguageAdapter for GoAdapter {
                 rel_dir,
                 language: Language::Go,
                 is_library_root: !dir.join("main.go").is_file(),
+                ts_base_url: None,
+                ts_paths: Vec::new(),
             });
         }
         Ok(pkgs)
