@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-arch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "codeknife-core",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-blast"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "codeknife-core",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-churn"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-clones"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "codeknife-core",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-comments"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "codeknife-core",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-dead"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "codeknife-core",
@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-deps"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-docs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "codeknife-core",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-fix"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-format"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "codeknife-core",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-intel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "codeknife-blast",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-lang"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "codeknife-core",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-map"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "codeknife-arch",
@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-mutate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "codeknife-blast",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-sec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "codeknife-core",
@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-slop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "codeknife-core",
@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "codeknife-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "codeknife-core",
