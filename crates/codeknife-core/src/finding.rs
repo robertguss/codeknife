@@ -174,14 +174,7 @@ pub struct Finding {
 
 impl Finding {
     #[must_use]
-    pub fn new(
-        rule: impl Into<String>,
-        blade: Blade,
-        severity: Severity,
-        location: Span,
-        message: impl Into<String>,
-        fix_hint: impl Into<String>,
-    ) -> Self {
+    pub fn new(rule: impl Into<String>, blade: Blade, severity: Severity, location: Span) -> Self {
         let rule_s = rule.into();
         let sym = location.symbol.as_deref().unwrap_or("-");
         let key_src = format!(
@@ -195,8 +188,8 @@ impl Finding {
             blade,
             severity,
             location,
-            message: message.into(),
-            fix_hint: fix_hint.into(),
+            message: String::new(),
+            fix_hint: String::new(),
             impact_score: match severity {
                 Severity::Error => 70.0,
                 Severity::Warning => 40.0,
@@ -207,6 +200,13 @@ impl Finding {
             evidence: Vec::new(),
             autofix: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_advice(mut self, message: impl Into<String>, fix_hint: impl Into<String>) -> Self {
+        self.message = message.into();
+        self.fix_hint = fix_hint.into();
+        self
     }
 
     #[must_use]

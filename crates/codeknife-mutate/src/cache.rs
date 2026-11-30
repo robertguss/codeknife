@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use codeknife_core::hash::xxh3_hex;
 use codeknife_core::ir::IR_DIR;
+use codeknife_lang::MutationSite;
 use serde::{Deserialize, Serialize};
 
 pub const CACHE_FILE: &str = ".codeknife/mutate-cache.json";
@@ -51,14 +52,11 @@ impl MutateCache {
     }
 
     #[must_use]
-    pub fn site_key(
-        file: &str,
-        fn_symbol: &str,
-        line: usize,
-        original: &str,
-        replacement: &str,
-    ) -> String {
-        let raw = format!("{file}\t{fn_symbol}\t{line}\t{original}\t{replacement}");
+    pub fn site_key(site: &MutationSite) -> String {
+        let raw = format!(
+            "{}\t{}\t{}\t{}\t{}",
+            site.file, site.fn_symbol, site.line, site.original, site.replacement
+        );
         xxh3_hex(raw.as_bytes())
     }
 

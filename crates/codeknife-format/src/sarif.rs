@@ -2,52 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use codeknife_core::finding::{RunReport, Severity};
+use codeknife_core::finding::{Finding, RunReport, Severity};
 use serde_json::{Value, json};
 
 #[must_use]
 pub fn render_sarif(report: &RunReport) -> String {
-    let mut rule_map: BTreeMap<&str, (&str, Severity)> = BTreeMap::new();
-    for f in &report.findings {
-        rule_map
-            .entry(f.rule.as_str())
-            .or_insert((f.fix_hint.as_str(), f.severity));
-    }
-
-    let rules: Vec<Value> = rule_map
-        .into_iter()
-        .map(|(id, (help, sev))| {
-            json!({
-                "id": id,
-                "shortDescription": { "text": id },
-                "help": { "text": help },
-                "defaultConfiguration": {
-                    "level": sarif_level(sev)
-                }
-            })
-        })
-        .collect();
-
-    let results: Vec<Value> = report
-        .findings
-        .iter()
-        .map(|f| {
-            json!({
-                "ruleId": f.rule,
-                "level": sarif_level(f.severity),
-                "message": { "text": format!("{} — fix: {}", f.message, f.fix_hint) },
-                "locations": [{
-                    "physicalLocation": {
-                        "artifactLocation": { "uri": f.location.file },
-                        "region": {
-                            "startLine": f.location.start_line.max(1),
-                            "endLine": f.location.end_line.max(f.location.start_line.max(1))
-                        }
-                    }
-                }]
-            })
-        })
-        .collect();
+    let rules = build_sarif_rules(&report.findings);
+    let results = build_sarif_results(&report.findings);
 
     let doc = json!({
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
@@ -66,6 +27,49 @@ pub fn render_sarif(report: &RunReport) -> String {
     });
 
     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn build_sarif_rules(findings: &[Finding]) -> Vec<Value> {
+    let mut rule_map: BTreeMap<&str, (&str, Severity)> = BTreeMap::new();
+    for f in findings {
+        rule_map
+            .entry(f.rule.as_str())
+            .or_insert((f.fix_hint.as_str(), f.severity));
+    }
+    rule_map
+        .into_iter()
+        .map(|(id, (help, sev))| {
+            json!({
+                "id": id,
+                "shortDescription": { "text": id },
+                "help": { "text": help },
+                "defaultConfiguration": { "level": sarif_level(sev) }
+            })
+        })
+        .collect()
+}
+
+fn build_sarif_results(findings: &[Finding]) -> Vec<Value> {
+    findings
+        .iter()
+        .map(|f| {
+            let start = f.location.start_line.max(1);
+            json!({
+                "ruleId": f.rule,
+                "level": sarif_level(f.severity),
+                "message": { "text": format!("{} — fix: {}", f.message, f.fix_hint) },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": f.location.file },
+                        "region": {
+                            "startLine": start,
+                            "endLine": f.location.end_line.max(start)
+                        }
+                    }
+                }]
+            })
+        })
+        .collect()
 }
 
 fn sarif_level(sev: Severity) -> &'static str {
@@ -90,14 +94,15 @@ mod tests {
             passed: false,
             ..Default::default()
         };
-        r.findings.push(Finding::new(
-            "CK_SLOP_EMPTY_CATCH",
-            Blade::Slop,
-            Severity::Error,
-            Span::lines("src/a.ts", 4, 6),
-            "empty catch block",
-            "handle or propagate the error",
-        ));
+        r.findings.push(
+            Finding::new(
+                "CK_SLOP_EMPTY_CATCH",
+                Blade::Slop,
+                Severity::Error,
+                Span::lines("src/a.ts", 4, 6),
+            )
+            .with_advice("empty catch block", "handle or propagate the error"),
+        );
         r.tally();
         let parsed: Value = serde_json::from_str(&render_sarif(&r)).unwrap();
         assert_eq!(parsed["version"], "2.1.0");

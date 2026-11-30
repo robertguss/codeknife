@@ -1,42 +1,32 @@
 //! Polyglot Tree-sitter language adapters for CodeKnife (Rust, TypeScript/JS, Python, Go).
 
 pub mod adapter;
+pub mod comments_extract;
 pub mod common;
+pub mod complexity;
 pub mod go_lang;
+pub mod mutants_extract;
 pub mod python;
+mod registry;
+pub mod resolve;
 pub mod rust_lang;
 pub mod shared_extract;
+pub mod test_extract;
+pub mod types;
 pub mod typescript;
-
-use codeknife_core::model::Language;
 
 pub use adapter::{
     LanguageAdapter, MutationOp, MutationSite, TestCommandSpec, build_code_model,
     build_code_model_for_files,
 };
 pub use common::{parse_source, ts_language};
-
-/// Returns the Tier-1 `LanguageAdapter` implementation for `lang`.
-#[must_use]
-pub fn adapter_for(lang: Language) -> Box<dyn LanguageAdapter> {
-    match lang {
-        Language::Rust => Box::new(rust_lang::RustAdapter),
-        Language::TypeScript => Box::new(typescript::TypeScriptAdapter {
-            language: Language::TypeScript,
-        }),
-        Language::JavaScript => Box::new(typescript::TypeScriptAdapter {
-            language: Language::JavaScript,
-        }),
-        Language::Python => Box::new(python::PythonAdapter),
-        Language::Go => Box::new(go_lang::GoAdapter),
-    }
-}
+pub use registry::adapter_for;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use codeknife_core::config::Config;
-    use codeknife_core::model::ItemKind;
+    use codeknife_core::model::{ItemKind, Language};
     use tempfile::TempDir;
 
     #[test]

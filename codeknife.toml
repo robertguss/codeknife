@@ -1,0 +1,9 @@
+# CodeKnife configuration for developing CodeKnife itself
+
+exclude = [
+    "target/**",
+    "tests/fixtures/**",
+]
+
+[thresholds]
+max_dir_members = 20

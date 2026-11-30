@@ -2,7 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::model::{CodeModel, ItemId, ItemKind, NodeId, RefKind, TangleId, ThingId, WrapperKind};
+pub use crate::graph_algo::{CohesionCluster, tarjan_scc};
+use crate::model::{
+    CodeModel, Item, ItemId, ItemKind, ModuleTree, NodeId, RefKind, Reference, TangleId, ThingId,
+    WrapperKind,
+};
 
 #[derive(Debug, Clone)]
 pub struct Thing {
@@ -26,13 +30,6 @@ pub struct ResolvedUse {
     pub line: usize,
 }
 
-/// Disjoint cohesive cluster discovered by LCOM4 connected components.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CohesionCluster {
-    pub methods: Vec<String>,
-    pub fields: Vec<String>,
-}
-
 pub struct Graph {
     pub things: Vec<Thing>,
     pub thing_of: Vec<Option<ThingId>>,
@@ -44,47 +41,20 @@ pub struct Graph {
     pub outbound_calls: HashMap<ItemId, Vec<ItemId>>,
 }
 
+type EdgeMaps = (
+    Vec<Vec<usize>>,
+    HashMap<ItemId, Vec<ItemId>>,
+    HashMap<ItemId, Vec<ItemId>>,
+);
+
 impl Graph {
     /// Builds the wrapper-transparent symbol & module graph from a populated `CodeModel`.
     #[must_use]
     pub fn build(model: &CodeModel) -> Self {
         let (things, thing_of) = build_things(model);
         let uses = build_uses(model, &thing_of);
-
-        let mut thing_adj: Vec<Vec<usize>> = vec![Vec::new(); things.len()];
-        let mut inbound_calls: HashMap<ItemId, Vec<ItemId>> = HashMap::new();
-        let mut outbound_calls: HashMap<ItemId, Vec<ItemId>> = HashMap::new();
-
-        for u in &uses {
-            if let (Some(ut), Some(tt)) = (u.user_thing, u.target_thing)
-                && ut != tt
-            {
-                thing_adj[ut.0 as usize].push(tt.0 as usize);
-            }
-            if u.kind == RefKind::Call
-                && let Some(caller) = u.user_item
-            {
-                outbound_calls
-                    .entry(caller)
-                    .or_default()
-                    .push(u.target_item);
-                inbound_calls.entry(u.target_item).or_default().push(caller);
-            }
-        }
-
-        let tangles: Vec<Vec<ThingId>> = tarjan_scc(&thing_adj)
-            .into_iter()
-            .filter(|scc| scc.len() >= 2)
-            .map(|scc| scc.into_iter().map(|i| ThingId(i as u32)).collect())
-            .collect();
-
-        let mut tangle_of = vec![None; things.len()];
-        for (tid, members) in tangles.iter().enumerate() {
-            for &m in members {
-                tangle_of[m.0 as usize] = Some(TangleId(tid as u32));
-            }
-        }
-
+        let (thing_adj, inbound_calls, outbound_calls) = collect_edge_maps(&uses, things.len());
+        let (tangles, tangle_of) = compute_tangles(&thing_adj, things.len());
         let module_cycles = compute_module_cycles(model);
 
         Self {
@@ -99,139 +69,123 @@ impl Graph {
         }
     }
 
-    /// Computes LCOM4 connected components across a set of methods using shared fields and intra-type calls.
+    /// Computes LCOM4 connected components across `methods` using shared fields and intra-type calls.
     #[must_use]
     pub fn lcom4_clusters(
-        methods: &[&crate::model::Item],
+        methods: &[&Item],
         internal_calls: &HashMap<ItemId, Vec<ItemId>>,
     ) -> Vec<CohesionCluster> {
-        if methods.len() <= 1 {
-            return Vec::new();
-        }
-        let n = methods.len();
-        let mut method_idx: HashMap<ItemId, usize> = HashMap::with_capacity(n);
-        for (i, m) in methods.iter().enumerate() {
-            method_idx.insert(m.id, i);
-        }
-
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut by_field: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (i, m) in methods.iter().enumerate() {
-            for f in &m.accessed_fields {
-                by_field.entry(f.as_str()).or_default().push(i);
-            }
-            if let Some(callees) = internal_calls.get(&m.id) {
-                for c in callees {
-                    if let Some(&j) = method_idx.get(c)
-                        && i != j
-                    {
-                        adj[i].push(j);
-                        adj[j].push(i);
-                    }
-                }
-            }
-        }
-        for owners in by_field.values() {
-            for win in owners.windows(2) {
-                adj[win[0]].push(win[1]);
-                adj[win[1]].push(win[0]);
-            }
-        }
-
-        let mut visited = vec![false; n];
-        let mut clusters = Vec::new();
-        for start in 0..n {
-            if visited[start] {
-                continue;
-            }
-            let mut stack = vec![start];
-            visited[start] = true;
-            let mut m_names = BTreeSet::new();
-            let mut f_names = BTreeSet::new();
-            while let Some(cur) = stack.pop() {
-                m_names.insert(methods[cur].name.clone());
-                for f in &methods[cur].accessed_fields {
-                    f_names.insert(f.clone());
-                }
-                for &nxt in &adj[cur] {
-                    if !visited[nxt] {
-                        visited[nxt] = true;
-                        stack.push(nxt);
-                    }
-                }
-            }
-            clusters.push(CohesionCluster {
-                methods: m_names.into_iter().collect(),
-                fields: f_names.into_iter().collect(),
-            });
-        }
-        clusters
+        crate::graph_algo::lcom4_clusters(methods, internal_calls)
     }
 }
 
+fn collect_edge_maps(uses: &[ResolvedUse], thing_count: usize) -> EdgeMaps {
+    let mut thing_adj = vec![Vec::new(); thing_count];
+    let mut inbound_calls: HashMap<ItemId, Vec<ItemId>> = HashMap::new();
+    let mut outbound_calls: HashMap<ItemId, Vec<ItemId>> = HashMap::new();
+
+    for u in uses {
+        if let (Some(ut), Some(tt)) = (u.user_thing, u.target_thing)
+            && ut != tt
+        {
+            thing_adj[ut.0 as usize].push(tt.0 as usize);
+        }
+        if u.kind == RefKind::Call
+            && let Some(caller) = u.user_item
+        {
+            outbound_calls
+                .entry(caller)
+                .or_default()
+                .push(u.target_item);
+            inbound_calls.entry(u.target_item).or_default().push(caller);
+        }
+    }
+    (thing_adj, inbound_calls, outbound_calls)
+}
+
+fn compute_tangles(
+    thing_adj: &[Vec<usize>],
+    count: usize,
+) -> (Vec<Vec<ThingId>>, Vec<Option<TangleId>>) {
+    let tangles: Vec<Vec<ThingId>> = tarjan_scc(thing_adj)
+        .into_iter()
+        .filter(|scc| scc.len() >= 2)
+        .map(|scc| scc.into_iter().map(|i| ThingId(i as u32)).collect())
+        .collect();
+    let mut tangle_of = vec![None; count];
+    for (tid, members) in tangles.iter().enumerate() {
+        for &m in members {
+            tangle_of[m.0 as usize] = Some(TangleId(tid as u32));
+        }
+    }
+    (tangles, tangle_of)
+}
+
 fn build_things(model: &CodeModel) -> (Vec<Thing>, Vec<Option<ThingId>>) {
-    let mut things: Vec<Thing> = Vec::new();
-    let mut thing_of: Vec<Option<ThingId>> = vec![None; model.items.len()];
-    let mut owner_map: HashMap<(NodeId, String), ThingId> = HashMap::new();
+    let mut things = Vec::new();
+    let mut thing_of = vec![None; model.items.len()];
+    let mut owner_map = HashMap::new();
 
     for item in &model.items {
-        if matches!(
-            item.kind,
-            ItemKind::Struct
-                | ItemKind::Class
-                | ItemKind::Enum
-                | ItemKind::Trait
-                | ItemKind::Interface
-        ) {
-            let tid = ThingId(things.len() as u32);
-            things.push(Thing {
-                id: tid,
-                item: item.id,
-                home: item.module,
-                name: item.qual_name.clone(),
-                members: vec![item.id],
-            });
-            thing_of[item.id.0 as usize] = Some(tid);
+        if is_type_item(item.kind) {
+            let tid = push_thing(&mut things, &mut thing_of, item);
             owner_map.insert((item.module, item.name.clone()), tid);
         }
     }
-
     for item in &model.items {
-        if thing_of[item.id.0 as usize].is_some() {
-            continue;
-        }
-        if let Some(owner_id) = item.owner_type
-            && let Some(tid) = thing_of[owner_id.0 as usize]
-        {
-            thing_of[item.id.0 as usize] = Some(tid);
-            things[tid.0 as usize].members.push(item.id);
-            continue;
-        }
-        if let Some(owner) = &item.owner_name
-            && let Some(&tid) = owner_map.get(&(item.module, owner.clone()))
-        {
-            thing_of[item.id.0 as usize] = Some(tid);
-            things[tid.0 as usize].members.push(item.id);
-            continue;
-        }
-        if matches!(
+        attach_item_to_thing(item, &owner_map, &mut things, &mut thing_of);
+    }
+    (things, thing_of)
+}
+
+fn is_type_item(kind: ItemKind) -> bool {
+    matches!(
+        kind,
+        ItemKind::Struct | ItemKind::Class | ItemKind::Enum | ItemKind::Trait | ItemKind::Interface
+    )
+}
+
+fn push_thing(things: &mut Vec<Thing>, thing_of: &mut [Option<ThingId>], item: &Item) -> ThingId {
+    let tid = ThingId(things.len() as u32);
+    things.push(Thing {
+        id: tid,
+        item: item.id,
+        home: item.module,
+        name: item.qual_name.clone(),
+        members: vec![item.id],
+    });
+    thing_of[item.id.0 as usize] = Some(tid);
+    tid
+}
+
+fn attach_item_to_thing(
+    item: &Item,
+    owner_map: &HashMap<(NodeId, String), ThingId>,
+    things: &mut Vec<Thing>,
+    thing_of: &mut [Option<ThingId>],
+) {
+    if thing_of[item.id.0 as usize].is_some() {
+        return;
+    }
+    let owner_tid = item
+        .owner_type
+        .and_then(|oid| thing_of[oid.0 as usize])
+        .or_else(|| {
+            item.owner_name
+                .as_ref()
+                .and_then(|name| owner_map.get(&(item.module, name.clone())).copied())
+        });
+    if let Some(tid) = owner_tid {
+        thing_of[item.id.0 as usize] = Some(tid);
+        things[tid.0 as usize].members.push(item.id);
+    } else if !item.is_test
+        && matches!(
             item.kind,
             ItemKind::Function | ItemKind::Const | ItemKind::Route
-        ) && !item.is_test
-        {
-            let tid = ThingId(things.len() as u32);
-            things.push(Thing {
-                id: tid,
-                item: item.id,
-                home: item.module,
-                name: item.qual_name.clone(),
-                members: vec![item.id],
-            });
-            thing_of[item.id.0 as usize] = Some(tid);
-        }
+        )
+    {
+        push_thing(things, thing_of, item);
     }
-
-    (things, thing_of)
 }
 
 fn unwrap_target(
@@ -242,79 +196,104 @@ fn unwrap_target(
     let mut override_kind = None;
     let mut seen = HashSet::new();
     while seen.insert(target) {
-        match model.wrappers.get(&target) {
-            Some(WrapperKind::Forwarder { target: next }) => {
-                if through.is_none() {
-                    through = Some(target);
-                }
-                target = *next;
-            }
-            Some(WrapperKind::FieldAccessor { field, mutable }) => {
-                if through.is_none() {
-                    through = Some(target);
-                }
-                override_kind = Some(if *mutable {
-                    RefKind::FieldWrite
-                } else {
-                    RefKind::FieldRead
-                });
-                target = *field;
-            }
-            None => break,
-        }
+        let Some(next) = step_wrapper(model, target, &mut through, &mut override_kind) else {
+            break;
+        };
+        target = next;
     }
     (target, through, override_kind)
 }
 
-fn build_uses(model: &CodeModel, thing_of: &[Option<ThingId>]) -> Vec<ResolvedUse> {
-    let mut uses = Vec::new();
-    for (idx, r) in model.references.iter().enumerate() {
-        if r.in_test {
-            continue;
+fn step_wrapper(
+    model: &CodeModel,
+    target: ItemId,
+    through: &mut Option<ItemId>,
+    override_kind: &mut Option<RefKind>,
+) -> Option<ItemId> {
+    match model.wrappers.get(&target)? {
+        WrapperKind::Forwarder { target: next } => {
+            *through = through.or(Some(target));
+            Some(*next)
         }
-        let Some(raw_target) = r.target_item else {
-            continue;
-        };
-        if model.wrappers.contains_key(&raw_target)
-            && let Some(from_item) = r.from_item
-            && model.wrappers.contains_key(&from_item)
-        {
-            continue;
+        WrapperKind::FieldAccessor { field, mutable } => {
+            *through = through.or(Some(target));
+            *override_kind = Some(if *mutable {
+                RefKind::FieldWrite
+            } else {
+                RefKind::FieldRead
+            });
+            Some(*field)
         }
-        let (target_item, through, kind_override) = unwrap_target(model, raw_target);
-        let user_thing = r.from_item.and_then(|id| thing_of[id.0 as usize]);
-        let target_thing = thing_of[target_item.0 as usize];
-        uses.push(ResolvedUse {
-            ref_idx: idx,
-            user_thing,
-            user_item: r.from_item,
-            target_item,
-            target_thing,
-            through_wrapper: through,
-            kind: kind_override.unwrap_or(r.kind),
-            from_module: r.from_module,
-            line: r.line,
-        });
     }
-    uses
+}
+
+fn build_uses(model: &CodeModel, thing_of: &[Option<ThingId>]) -> Vec<ResolvedUse> {
+    model
+        .references
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, r)| resolve_single_use(model, thing_of, idx, r))
+        .collect()
+}
+
+fn resolve_single_use(
+    model: &CodeModel,
+    thing_of: &[Option<ThingId>],
+    idx: usize,
+    r: &Reference,
+) -> Option<ResolvedUse> {
+    if r.in_test {
+        return None;
+    }
+    let raw_target = r.target_item?;
+    if model.wrappers.contains_key(&raw_target)
+        && r.from_item
+            .is_some_and(|from| model.wrappers.contains_key(&from))
+    {
+        return None;
+    }
+    let (target_item, through, kind_override) = unwrap_target(model, raw_target);
+    Some(ResolvedUse {
+        ref_idx: idx,
+        user_thing: r.from_item.and_then(|id| thing_of[id.0 as usize]),
+        user_item: r.from_item,
+        target_item,
+        target_thing: thing_of[target_item.0 as usize],
+        through_wrapper: through,
+        kind: kind_override.unwrap_or(r.kind),
+        from_module: r.from_module,
+        line: r.line,
+    })
+}
+
+fn is_parent_child_modules(tree: &ModuleTree, a: NodeId, b: NodeId) -> bool {
+    if tree.ancestors(a).contains(&b) || tree.ancestors(b).contains(&a) {
+        return true;
+    }
+    let (Some(na), Some(nb)) = (tree.get(a), tree.get(b)) else {
+        return false;
+    };
+    is_qual_prefix(&na.qual_name, &nb.qual_name) || is_qual_prefix(&nb.qual_name, &na.qual_name)
+}
+
+fn is_qual_prefix(parent: &str, child: &str) -> bool {
+    if parent.is_empty() || child.len() <= parent.len() || !child.starts_with(parent) {
+        return false;
+    }
+    let rest = &child[parent.len()..];
+    rest.starts_with("::") || rest.starts_with('/') || rest.starts_with('.')
 }
 
 fn compute_module_cycles(model: &CodeModel) -> Vec<Vec<NodeId>> {
-    let n = model.tree.nodes.len();
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); model.tree.nodes.len()];
     for edge in &model.imports {
-        if edge.from_module != edge.to_module {
-            adj[edge.from_module.0 as usize].insert(edge.to_module.0 as usize);
-        }
+        record_mod_edge(&model.tree, edge.from_module, edge.to_module, &mut adj);
     }
     for r in &model.references {
-        if r.in_test {
-            continue;
-        }
-        if let Some(tm) = r.target_module
-            && tm != r.from_module
+        if !r.in_test
+            && let Some(tm) = r.target_module
         {
-            adj[r.from_module.0 as usize].insert(tm.0 as usize);
+            record_mod_edge(&model.tree, r.from_module, tm, &mut adj);
         }
     }
     let adj_vecs: Vec<Vec<usize>> = adj.into_iter().map(|s| s.into_iter().collect()).collect();
@@ -325,68 +304,10 @@ fn compute_module_cycles(model: &CodeModel) -> Vec<Vec<NodeId>> {
         .collect()
 }
 
-/// Iterative-safe Tarjan strongly connected components ordered deterministically.
-#[must_use]
-pub fn tarjan_scc(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    struct State<'a> {
-        adj: &'a [Vec<usize>],
-        index: usize,
-        indices: Vec<Option<usize>>,
-        lowlink: Vec<usize>,
-        on_stack: Vec<bool>,
-        stack: Vec<usize>,
-        sccs: Vec<Vec<usize>>,
+fn record_mod_edge(tree: &ModuleTree, from: NodeId, to: NodeId, adj: &mut [BTreeSet<usize>]) {
+    if from != to && !is_parent_child_modules(tree, from, to) {
+        adj[from.0 as usize].insert(to.0 as usize);
     }
-
-    fn strong_connect(v: usize, st: &mut State<'_>) {
-        st.indices[v] = Some(st.index);
-        st.lowlink[v] = st.index;
-        st.index += 1;
-        st.stack.push(v);
-        st.on_stack[v] = true;
-
-        for &w in &st.adj[v] {
-            if st.indices[w].is_none() {
-                strong_connect(w, st);
-                st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
-            } else if st.on_stack[w]
-                && let Some(wi) = st.indices[w]
-            {
-                st.lowlink[v] = st.lowlink[v].min(wi);
-            }
-        }
-
-        if Some(st.lowlink[v]) == st.indices[v] {
-            let mut scc = Vec::new();
-            while let Some(w) = st.stack.pop() {
-                st.on_stack[w] = false;
-                scc.push(w);
-                if w == v {
-                    break;
-                }
-            }
-            scc.sort_unstable();
-            st.sccs.push(scc);
-        }
-    }
-
-    let n = adj.len();
-    let mut state = State {
-        adj,
-        index: 0,
-        indices: vec![None; n],
-        lowlink: vec![0; n],
-        on_stack: vec![false; n],
-        stack: Vec::new(),
-        sccs: Vec::new(),
-    };
-    for v in 0..n {
-        if state.indices[v].is_none() {
-            strong_connect(v, &mut state);
-        }
-    }
-    state.sccs.sort();
-    state.sccs
 }
 
 /// Summarizes edge weights between modules for reporting cycle break costs.
@@ -406,9 +327,7 @@ pub fn module_edge_counts(model: &CodeModel) -> BTreeMap<(NodeId, NodeId), usize
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{
-        Item, ItemMetrics, Language, ModuleTree, NewNode, NodeKind, Reference, Visibility,
-    };
+    use crate::model::{ItemMetrics, Language, NewNode, NodeKind, Visibility};
 
     #[test]
     fn tarjan_finds_cycles_and_ignores_acyclic_nodes() {
@@ -529,5 +448,70 @@ mod tests {
         assert_eq!(clusters.len(), 2);
         assert_eq!(clusters[0].methods, vec!["load_a", "save_a"]);
         assert_eq!(clusters[1].methods, vec!["render_b", "style_b"]);
+    }
+
+    #[test]
+    fn parent_child_module_edges_do_not_form_cycles() {
+        let mut model = CodeModel::default();
+        let pkg = model.tree.add_node(NewNode {
+            kind: NodeKind::Package,
+            name: "demo".into(),
+            qual_name: "demo".into(),
+            parent: NodeId(0),
+            dir_path: "src".into(),
+            language: Some(Language::Rust),
+            is_library_root: true,
+        });
+        let sub_a = model.tree.add_node(NewNode {
+            kind: NodeKind::Module,
+            name: "a".into(),
+            qual_name: "demo::a".into(),
+            parent: pkg,
+            dir_path: "src".into(),
+            language: Some(Language::Rust),
+            is_library_root: false,
+        });
+        let sub_b = model.tree.add_node(NewNode {
+            kind: NodeKind::Module,
+            name: "b".into(),
+            qual_name: "demo::b".into(),
+            parent: pkg,
+            dir_path: "src".into(),
+            language: Some(Language::Rust),
+            is_library_root: false,
+        });
+        model.imports.push(crate::model::ImportEdge {
+            from_file: crate::model::FileId(0),
+            from_module: pkg,
+            to_module: sub_a,
+            raw_path: "a".into(),
+            line: 1,
+        });
+        model.imports.push(crate::model::ImportEdge {
+            from_file: crate::model::FileId(1),
+            from_module: sub_a,
+            to_module: pkg,
+            raw_path: "crate".into(),
+            line: 1,
+        });
+        let g = Graph::build(&model);
+        assert!(g.module_cycles.is_empty());
+
+        model.imports.push(crate::model::ImportEdge {
+            from_file: crate::model::FileId(1),
+            from_module: sub_a,
+            to_module: sub_b,
+            raw_path: "crate::b".into(),
+            line: 2,
+        });
+        model.imports.push(crate::model::ImportEdge {
+            from_file: crate::model::FileId(2),
+            from_module: sub_b,
+            to_module: sub_a,
+            raw_path: "crate::a".into(),
+            line: 2,
+        });
+        let g2 = Graph::build(&model);
+        assert_eq!(g2.module_cycles.len(), 1);
     }
 }

@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use codeknife_core::config::ArchConfig;
 use codeknife_core::finding::{Blade, Finding, Severity, Span};
-use codeknife_core::model::{CodeModel, NodeId};
+use codeknife_core::model::{CodeModel, ImportEdge, NodeId};
 use globset::Glob;
 
 pub fn check_layers(
@@ -12,43 +12,46 @@ pub fn check_layers(
     arch: &ArchConfig,
     changed_files: Option<&BTreeSet<String>>,
 ) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    let mut module_sample_file: HashMap<NodeId, &str> = HashMap::new();
+    let mut sample_file: HashMap<NodeId, &str> = HashMap::new();
     for f in &model.files {
-        module_sample_file
-            .entry(f.module)
-            .or_insert(f.path.as_str());
+        sample_file.entry(f.module).or_insert(f.path.as_str());
     }
-
+    let mut findings = Vec::new();
     for imp in &model.imports {
         let from_file = &model.file(imp.from_file).path;
-        if let Some(filter) = changed_files
-            && !filter.contains(from_file)
-        {
+        if changed_files.is_some_and(|f| !f.contains(from_file)) {
             continue;
         }
-        let Some(&to_file) = module_sample_file.get(&imp.to_module) else {
-            continue;
-        };
-
-        if let Some((reason, hint)) =
-            edge_violation(from_file, to_file, imp.from_module == imp.to_module, arch)
-        {
-            findings.push(
-                Finding::new(
-                    "CK_ARCH_LAYER_VIOLATION",
-                    Blade::Arch,
-                    Severity::Error,
-                    Span::lines(from_file, imp.line, imp.line).with_symbol(imp.raw_path.clone()),
-                    format!("forbidden dependency `{from_file}` -> `{to_file}` ({reason})"),
-                    hint,
-                )
-                .with_impact(85.0),
-            );
+        if let Some(&to_file) = sample_file.get(&imp.to_module) {
+            push_import_violation(imp, from_file, to_file, (arch, &mut findings));
         }
     }
-
     findings
+}
+
+fn push_import_violation(
+    imp: &ImportEdge,
+    from_file: &str,
+    to_file: &str,
+    (arch, out): (&ArchConfig, &mut Vec<Finding>),
+) {
+    let same_module = imp.from_module == imp.to_module;
+    let Some((reason, hint)) = edge_violation(from_file, to_file, same_module, arch) else {
+        return;
+    };
+    out.push(
+        Finding::new(
+            "CK_ARCH_LAYER_VIOLATION",
+            Blade::Arch,
+            Severity::Error,
+            Span::lines(from_file, imp.line, imp.line).with_symbol(imp.raw_path.clone()),
+        )
+        .with_advice(
+            format!("forbidden dependency `{from_file}` -> `{to_file}` ({reason})"),
+            hint,
+        )
+        .with_impact(85.0),
+    );
 }
 
 /// Evaluates whether importing `to_file` from `from_file` violates any rule in `arch`.

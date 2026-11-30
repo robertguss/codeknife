@@ -200,9 +200,8 @@ mod tests {
             Blade::Arch,
             Severity::Error,
             Span::lines("src/app.rs", 10, 80).with_symbol(sym),
-            "too long",
-            "split it",
         )
+        .with_advice("too long", "split it")
         .with_metric(metric)
     }
 

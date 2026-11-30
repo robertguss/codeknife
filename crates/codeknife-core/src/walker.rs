@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use ignore::WalkBuilder;
+use ignore::{DirEntry, WalkBuilder};
 
 use crate::model::Language;
 
@@ -26,18 +26,14 @@ pub fn detect_language(path: &Path) -> Option<Language> {
 /// Checks common generated-file markers in the first few lines.
 #[must_use]
 pub fn is_generated_source(content: &str) -> bool {
-    for line in content.lines().take(8) {
+    content.lines().take(8).any(|line| {
         let lower = line.to_ascii_lowercase();
-        if lower.contains("code generated")
+        lower.contains("code generated")
             || lower.contains("@generated")
             || lower.contains("do not edit")
             || lower.contains("automatically generated")
             || lower.contains("auto-generated")
-        {
-            return true;
-        }
-    }
-    false
+    })
 }
 
 /// Builds a compiled `GlobSet` from config exclude patterns.
@@ -57,55 +53,55 @@ pub fn walk_source_files(root: &Path, excludes: &GlobSet) -> Result<Vec<Discover
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                "target"
-                    | "node_modules"
-                    | ".git"
-                    | ".codeknife"
-                    | "vendor"
-                    | "dist"
-                    | "build"
-                    | ".venv"
-                    | "venv"
-                    | "__pycache__"
-                    | ".next"
-            )
-        })
+        .filter_entry(|entry| !is_ignored_dir(entry))
         .build();
 
-    for entry in walker {
-        let Ok(entry) = entry else { continue };
-        let Some(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_file() {
-            continue;
-        }
-        let abs = entry.into_path();
-        let Ok(rel) = abs.strip_prefix(root) else {
-            continue;
-        };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if excludes.is_match(&rel_str) {
-            continue;
-        }
-        // Skip declaration files and minified JS
-        if rel_str.ends_with(".d.ts") || rel_str.ends_with(".min.js") {
-            continue;
-        }
-        if let Some(language) = detect_language(&abs) {
-            out.push(DiscoveredFile {
-                abs_path: abs,
-                rel_path: rel_str,
-                language,
-            });
+    for entry in walker.flatten() {
+        if let Some(df) = process_walk_entry(entry, root, excludes) {
+            out.push(df);
         }
     }
     out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     Ok(out)
+}
+
+fn is_ignored_dir(entry: &DirEntry) -> bool {
+    let name = entry.file_name().to_string_lossy();
+    matches!(
+        name.as_ref(),
+        "target"
+            | "node_modules"
+            | ".git"
+            | ".codeknife"
+            | "vendor"
+            | "dist"
+            | "build"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".next"
+    )
+}
+
+fn process_walk_entry(entry: DirEntry, root: &Path, excludes: &GlobSet) -> Option<DiscoveredFile> {
+    if !entry.file_type()?.is_file() {
+        return None;
+    }
+    let abs = entry.into_path();
+    let rel_str = abs
+        .strip_prefix(root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    if excludes.is_match(&rel_str) || rel_str.ends_with(".d.ts") || rel_str.ends_with(".min.js") {
+        return None;
+    }
+    let language = detect_language(&abs)?;
+    Some(DiscoveredFile {
+        abs_path: abs,
+        rel_path: rel_str,
+        language,
+    })
 }
 
 #[cfg(test)]

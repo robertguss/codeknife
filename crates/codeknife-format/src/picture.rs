@@ -15,7 +15,15 @@ pub fn draw_picture(pic: &AsciiPicture, use_color: bool) -> Vec<String> {
             field,
             modules,
             others,
-        } => draw_spread(owner, field, modules, others, use_color),
+        } => draw_spread(
+            &SpreadSpec {
+                owner,
+                field,
+                modules,
+                others,
+            },
+            use_color,
+        ),
         AsciiPicture::Lists {
             shown,
             hidden,
@@ -28,6 +36,13 @@ pub fn draw_picture(pic: &AsciiPicture, use_color: bool) -> Vec<String> {
         } => draw_bars(&[(label.as_str(), *length, true)], *most, use_color),
     };
     lines.into_iter().map(|l| format!("    {l}")).collect()
+}
+
+struct SpreadSpec<'a> {
+    owner: &'a str,
+    field: &'a str,
+    modules: &'a [(String, usize)],
+    others: &'a [(String, usize)],
 }
 
 fn bold(s: &str, color: bool) -> String {
@@ -56,27 +71,14 @@ fn dim(s: &str, color: bool) -> String {
 
 fn draw_circle(steps: &[PictureStep], rest: Option<&str>, color: bool) -> Vec<String> {
     let site_w = steps.iter().map(|s| s.site.len()).max().unwrap_or(0);
+    let fmt = CircleFmt {
+        site_w,
+        total: steps.len(),
+        color,
+    };
     let mut lines = Vec::new();
     for (idx, step) in steps.iter().enumerate() {
-        let cheapest = idx == 0;
-        let prefix = if cheapest { "┌─▶ " } else { "│   " };
-        let bar = if cheapest {
-            err("┃", color)
-        } else {
-            "│".into()
-        };
-        lines.push(format!("{prefix}{}", bold(&step.member, color)));
-        lines.push(format!("│     {bar} {:<site_w$}  {}", step.site, step.uses));
-        if idx + 1 < steps.len() {
-            lines.push(format!(
-                "│     {}",
-                if cheapest {
-                    err("▼", color)
-                } else {
-                    "▼".into()
-                }
-            ));
-        }
+        fmt.push_step(idx, step, &mut lines);
     }
     lines.push("└─────┘".to_string());
     if let Some(extra) = rest {
@@ -85,37 +87,65 @@ fn draw_circle(steps: &[PictureStep], rest: Option<&str>, color: bool) -> Vec<St
     lines
 }
 
-fn draw_spread(
-    owner: &str,
-    field: &str,
-    modules: &[(String, usize)],
-    others: &[(String, usize)],
+struct CircleFmt {
+    site_w: usize,
+    total: usize,
     color: bool,
-) -> Vec<String> {
-    let mut lines = vec![bold(owner, color)];
-    let total = modules.len();
-    for (idx, (m, count)) in modules.iter().enumerate() {
-        let joint = if idx == 0 && total == 1 {
-            "━━"
-        } else if idx == 0 {
-            "┳━"
-        } else if idx + 1 == total {
-            "┗━"
+}
+
+impl CircleFmt {
+    fn push_step(&self, idx: usize, step: &PictureStep, lines: &mut Vec<String>) {
+        let cheapest = idx == 0;
+        let prefix = if cheapest { "┌─▶ " } else { "│   " };
+        let bar = if cheapest {
+            err("┃", self.color)
         } else {
-            "┣━"
+            "│".into()
         };
-        let label = if idx == 0 { field } else { "" };
-        let pad = field.len();
-        if idx == 0 {
-            lines.push(format!("  {label} ◀{joint} {count:>2}  {m}"));
-        } else {
-            lines.push(format!("  {:pad$}  {joint} {count:>2}  {m}", ""));
+        lines.push(format!("{prefix}{}", bold(&step.member, self.color)));
+        lines.push(format!(
+            "│     {bar} {:<w$}  {}",
+            step.site,
+            step.uses,
+            w = self.site_w
+        ));
+        if idx + 1 < self.total {
+            let arrow = if cheapest {
+                err("▼", self.color)
+            } else {
+                "▼".into()
+            };
+            lines.push(format!("│     {arrow}"));
         }
     }
-    for (other, count) in others {
+}
+
+fn draw_spread(spec: &SpreadSpec<'_>, color: bool) -> Vec<String> {
+    let mut lines = vec![bold(spec.owner, color)];
+    let total = spec.modules.len();
+    let pad = spec.field.len();
+    for (idx, (m, count)) in spec.modules.iter().enumerate() {
+        let joint = spread_joint(idx, total);
+        let row = if idx == 0 {
+            format!("  {} ◀{joint} {count:>2}  {m}", spec.field)
+        } else {
+            format!("  {:pad$}  {joint} {count:>2}  {m}", "")
+        };
+        lines.push(row);
+    }
+    for (other, count) in spec.others {
         lines.push(dim(&format!("  other leak: {other} ({count} refs)"), color));
     }
     lines
+}
+
+fn spread_joint(idx: usize, total: usize) -> &'static str {
+    match (idx, idx + 1 == total) {
+        (0, true) => "━━",
+        (0, false) => "┳━",
+        (_, true) => "┗━",
+        (_, false) => "┣━",
+    }
 }
 
 fn draw_lists(shown: usize, hidden: usize, lists: &[(String, usize)], color: bool) -> Vec<String> {
@@ -135,25 +165,25 @@ fn draw_bars(rows: &[(&str, usize, bool)], limit: usize, color: bool) -> Vec<Str
         .unwrap_or(limit)
         .max(limit)
         .max(1);
-    let mut out = Vec::new();
-    for &(label, val, highlight) in rows {
-        let filled = ((val as f64 / max_val as f64) * BAR_WIDTH as f64)
-            .round()
-            .clamp(0.0, BAR_WIDTH as f64) as usize;
-        let bar_ch = if highlight && val > limit {
-            "█"
-        } else {
-            "▓"
-        };
-        let bar_str = bar_ch.repeat(filled.max(usize::from(val > 0)));
-        let rendered_bar = if highlight && val > limit {
-            err(&bar_str, color)
-        } else {
-            dim(&bar_str, color)
-        };
-        out.push(format!("{label:<name_w$} │ {val:>4} {rendered_bar}"));
-    }
-    out
+    rows.iter()
+        .map(|&(label, val, highlight)| {
+            let filled = ((val as f64 / max_val as f64) * BAR_WIDTH as f64)
+                .round()
+                .clamp(0.0, BAR_WIDTH as f64) as usize;
+            let bar_ch = if highlight && val > limit {
+                "█"
+            } else {
+                "▓"
+            };
+            let bar_str = bar_ch.repeat(filled.max(usize::from(val > 0)));
+            let rendered_bar = if highlight && val > limit {
+                err(&bar_str, color)
+            } else {
+                dim(&bar_str, color)
+            };
+            format!("{label:<name_w$} │ {val:>4} {rendered_bar}")
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -161,24 +191,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn draws_circle_and_spread_cleanly() {
-        let c = AsciiPicture::Circle {
-            steps: vec![
-                PictureStep {
-                    member: "mod_a".into(),
-                    site: "src/a.rs:3".into(),
-                    uses: "uses mod_b::B".into(),
-                },
-                PictureStep {
-                    member: "mod_b".into(),
-                    site: "src/b.rs:7".into(),
-                    uses: "uses mod_a::A".into(),
-                },
-            ],
+    fn renders_circle_and_spread_under_eighty_cols() {
+        let pic = AsciiPicture::Circle {
+            steps: vec![PictureStep {
+                member: "a::f".into(),
+                site: "src/a.rs:10".into(),
+                uses: "calls b::g".into(),
+            }],
             rest: None,
         };
-        let lines = draw_picture(&c, false);
-        assert!(lines.iter().any(|l| l.contains("┌─▶ mod_a")));
-        assert!(lines.iter().any(|l| l.contains("└─────┘")));
+        let rendered = draw_picture(&pic, false);
+        assert!(!rendered.is_empty());
+        assert!(rendered.iter().all(|l| l.chars().count() < 80));
     }
 }

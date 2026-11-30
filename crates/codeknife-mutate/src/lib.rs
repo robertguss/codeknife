@@ -3,21 +3,20 @@
 pub mod cache;
 pub mod worker;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use codeknife_core::config::Config;
 use codeknife_core::coverage::CoverageReport;
 use codeknife_core::finding::{Blade, Finding, Severity, Span};
 use codeknife_core::model::{CodeModel, ItemKind};
 use codeknife_lang::{MutationSite, adapter_for, parse_source};
-use rayon::prelude::*;
 
 use crate::cache::{CachedMutant, MutantOutcome, MutateCache};
-use crate::worker::{CommandStatus, WorkerWorkspace, run_test_with_timeout};
+use crate::worker::{
+    ParallelMutateSpec, measure_baseline_timeout, resolve_test_command, run_mutants_parallel,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct MutateOptions {
@@ -42,6 +41,13 @@ pub struct MutateResult {
     pub notes: Vec<String>,
 }
 
+struct MutateRunner<'a> {
+    model: &'a CodeModel,
+    cfg: &'a Config,
+    changed_files: Option<&'a BTreeSet<String>>,
+    opts: &'a MutateOptions,
+}
+
 /// Runs `--scan` listing or executes surgical diff/CRAP-scoped mutation testing.
 pub fn analyze(
     model: &CodeModel,
@@ -49,138 +55,215 @@ pub fn analyze(
     changed_files: Option<&BTreeSet<String>>,
     opts: &MutateOptions,
 ) -> Result<MutateResult> {
-    let cov_report = match &opts.coverage_path {
-        Some(p) => Some(CoverageReport::load_file(p, &model.root)?),
-        None => CoverageReport::discover(&model.root, &cfg.coverage.paths)?,
+    let runner = MutateRunner {
+        model,
+        cfg,
+        changed_files,
+        opts,
     };
+    runner.run()
+}
 
-    let target_fns = select_target_functions(model, cfg, changed_files, cov_report.as_ref(), opts);
-    let mut all_sites: Vec<(MutationSite, String)> = Vec::new();
-    let mut skipped_uncovered = 0usize;
+impl MutateRunner<'_> {
+    fn run(&self) -> Result<MutateResult> {
+        let cov_report = load_coverage(self.model, self.cfg, self.opts)?;
+        let target_fns = self.select_target_functions(cov_report.as_ref());
+        let (all_sites, skipped_uncovered) =
+            self.collect_covered_sites(&target_fns, cov_report.as_ref());
+        let total_sites = all_sites.len();
+        if self.opts.scan_only {
+            return Ok(scan_only_result(&all_sites, skipped_uncovered));
+        }
+        self.execute_mutation_campaign(all_sites, total_sites, skipped_uncovered)
+    }
 
-    for file in &model.files {
-        if file.is_test_file {
-            continue;
-        }
-        if let Some(filter) = changed_files
-            && !filter.contains(&file.path)
-        {
-            continue;
-        }
-        let Some(tree) = parse_source(file.language, &file.path, &file.source) else {
-            continue;
+    fn select_target_functions(&self, cov: Option<&CoverageReport>) -> HashMap<String, String> {
+        let mut scored: Vec<(f64, String, String)> = self
+            .model
+            .items
+            .iter()
+            .filter(|i| !i.is_test && matches!(i.kind, ItemKind::Function | ItemKind::Method))
+            .filter_map(|i| self.score_target_item(i, cov))
+            .collect();
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let limit = if self.changed_files.is_some() && self.opts.top_crap.is_none() {
+            scored.len()
+        } else {
+            self.opts.top_crap.unwrap_or(self.cfg.mutate.top_crap)
         };
-        let sites = adapter_for(file.language).mutation_sites(file, &tree, &model.items);
-        let file_cov = cov_report.as_ref().and_then(|c| c.lookup(&file.path));
-
-        for site in sites {
-            if !target_fns.contains_key(&site.fn_symbol) {
-                continue;
-            }
-            if let Some(fc) = file_cov
-                && !fc.is_line_covered(site.line)
-            {
-                skipped_uncovered += 1;
-                continue;
-            }
-            let body_sha = target_fns[&site.fn_symbol].clone();
-            all_sites.push((site, body_sha));
-        }
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, sym, sha)| (sym, sha))
+            .collect()
     }
 
-    let total_sites = all_sites.len();
-    if opts.scan_only {
-        let mut findings = Vec::new();
-        for (site, _) in &all_sites {
-            findings.push(
-                Finding::new(
-                    "CK_MUTATE_SITE",
-                    Blade::Mutate,
-                    Severity::Info,
-                    Span::lines(&site.file, site.line, site.line).with_symbol(&site.fn_symbol),
-                    format!("candidate mutant: {}", site.description),
-                    "Run `codeknife mutate` without `--scan` to test whether tests kill this mutant.",
-                )
-                .with_impact(10.0),
-            );
+    fn score_target_item(
+        &self,
+        item: &codeknife_core::model::Item,
+        cov: Option<&CoverageReport>,
+    ) -> Option<(f64, String, String)> {
+        let file = self.model.file(item.file);
+        if file.is_test_file || self.changed_files.is_some_and(|f| !f.contains(&file.path)) {
+            return None;
         }
-        return Ok(MutateResult {
-            findings,
-            total_sites,
-            skipped_uncovered,
-            notes: vec![format!(
-                "scan: {total_sites} covered candidate mutation sites ({skipped_uncovered} uncovered skipped)"
-            )],
-            ..Default::default()
-        });
+        let cc = item.metrics.cyclomatic.max(1) as f64;
+        let c_frac = cov
+            .and_then(|rep| rep.lookup(&file.path))
+            .and_then(|fc| fc.function_coverage(item.start_line, item.end_line))
+            .unwrap_or(0.0);
+        let crap = cc * cc * (1.0 - c_frac).powi(3) + cc;
+        Some((crap, item.qual_name.clone(), item.body_sha256.clone()))
     }
 
-    let test_cmd = resolve_test_command(model, cfg, opts)?;
-    let (base_status, base_elapsed) =
-        run_test_with_timeout(&model.root, &test_cmd, Duration::from_secs(120))?;
-    if base_status != CommandStatus::Passed {
-        bail!(
-            "baseline tests failed (`{test_cmd}`); fix baseline tests before running `codeknife mutate`"
+    fn collect_covered_sites(
+        &self,
+        target_fns: &HashMap<String, String>,
+        cov: Option<&CoverageReport>,
+    ) -> (Vec<(MutationSite, String)>, usize) {
+        let mut all_sites = Vec::new();
+        let mut skipped_uncovered = 0usize;
+        for file in &self.model.files {
+            if file.is_test_file || self.changed_files.is_some_and(|f| !f.contains(&file.path)) {
+                continue;
+            }
+            let Some(tree) = parse_source(file.language, &file.path, &file.source) else {
+                continue;
+            };
+            let sites = adapter_for(file.language).mutation_sites(file, &tree, &self.model.items);
+            let file_cov = cov.and_then(|c| c.lookup(&file.path));
+            for site in sites {
+                let Some(sha) = target_fns.get(&site.fn_symbol) else {
+                    continue;
+                };
+                if file_cov.is_some_and(|fc| !fc.is_line_covered(site.line)) {
+                    skipped_uncovered += 1;
+                    continue;
+                }
+                all_sites.push((site, sha.clone()));
+            }
+        }
+        (all_sites, skipped_uncovered)
+    }
+
+    fn execute_mutation_campaign(
+        &self,
+        all_sites: Vec<(MutationSite, String)>,
+        total_sites: usize,
+        skipped_uncovered: usize,
+    ) -> Result<MutateResult> {
+        let explicit = self.opts.test_command.as_deref().or(self
+            .cfg
+            .mutate
+            .test_command
+            .as_deref());
+        let test_cmd = resolve_test_command(self.model, explicit)?;
+        let timeout = measure_baseline_timeout(
+            &self.model.root,
+            &test_cmd,
+            u64::from(self.cfg.mutate.timeout_multiplier),
+            self.cfg.mutate.min_timeout_secs,
+        )?;
+        let mut cache = load_cache(self.model, self.opts.no_cache)?;
+        let (to_run, cached_killed) = split_cached_sites(all_sites, &cache, self.opts.mutate_all);
+        let spec = ParallelMutateSpec {
+            root: &self.model.root,
+            test_cmd: &test_cmd,
+            timeout,
+            max_jobs: self.opts.jobs.unwrap_or(self.cfg.mutate.max_jobs),
+        };
+        let results = run_mutants_parallel(&spec, to_run)?;
+        let _ = std::fs::remove_dir(self.model.root.join(".codeknife").join("workers"));
+        let mut res = summarize_results(
+            results,
+            &mut cache,
+            (total_sites, cached_killed, skipped_uncovered),
         );
+        if !self.opts.no_cache {
+            cache.save(&self.model.root)?;
+        }
+        res.notes = vec![format_score_note(&res)];
+        Ok(res)
     }
+}
 
-    let timeout = Duration::from_secs(
-        (base_elapsed
-            .as_secs()
-            .saturating_mul(u64::from(cfg.mutate.timeout_multiplier)))
-        .max(cfg.mutate.min_timeout_secs),
-    );
+fn load_coverage(
+    model: &CodeModel,
+    cfg: &Config,
+    opts: &MutateOptions,
+) -> Result<Option<CoverageReport>> {
+    match &opts.coverage_path {
+        Some(p) => Ok(Some(CoverageReport::load_file(p, &model.root)?)),
+        None => CoverageReport::discover(&model.root, &cfg.coverage.paths),
+    }
+}
 
-    let mut cache = if opts.no_cache {
-        MutateCache::default()
+fn scan_only_result(
+    all_sites: &[(MutationSite, String)],
+    skipped_uncovered: usize,
+) -> MutateResult {
+    let findings = all_sites
+        .iter()
+        .map(|(site, _)| {
+            Finding::new(
+                "CK_MUTATE_SITE",
+                Blade::Mutate,
+                Severity::Info,
+                Span::lines(&site.file, site.line, site.line).with_symbol(&site.fn_symbol),
+            )
+            .with_advice(
+                format!("candidate mutant: {}", site.description),
+                "Run `codeknife mutate` without `--scan` to test whether tests kill this mutant.",
+            )
+            .with_impact(10.0)
+        })
+        .collect();
+    MutateResult {
+        findings,
+        total_sites: all_sites.len(),
+        skipped_uncovered,
+        notes: vec![format!(
+            "scan: {} covered candidate mutation sites ({skipped_uncovered} uncovered skipped)",
+            all_sites.len()
+        )],
+        ..Default::default()
+    }
+}
+
+fn load_cache(model: &CodeModel, no_cache: bool) -> Result<MutateCache> {
+    if no_cache {
+        Ok(MutateCache::default())
     } else {
-        MutateCache::load(&model.root)?
-    };
+        MutateCache::load(&model.root)
+    }
+}
 
+fn split_cached_sites(
+    all_sites: Vec<(MutationSite, String)>,
+    cache: &MutateCache,
+    mutate_all: bool,
+) -> (Vec<(String, MutationSite, String)>, usize) {
     let mut to_run = Vec::new();
     let mut cached_killed = 0usize;
     for (site, sha) in all_sites {
-        let key = MutateCache::site_key(
-            &site.file,
-            &site.fn_symbol,
-            site.line,
-            &site.original,
-            &site.replacement,
-        );
-        if !opts.mutate_all && cache.was_killed_for_unchanged_fn(&key, &sha) {
+        let key = MutateCache::site_key(&site);
+        if !mutate_all && cache.was_killed_for_unchanged_fn(&key, &sha) {
             cached_killed += 1;
         } else {
             to_run.push((key, site, sha));
         }
     }
+    (to_run, cached_killed)
+}
 
-    let jobs = opts
-        .jobs
-        .unwrap_or(cfg.mutate.max_jobs)
-        .max(1)
-        .min(to_run.len().max(1));
-
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build()?;
-    let next_wid = AtomicUsize::new(0);
-    let results: Vec<(String, MutationSite, String, MutantOutcome)> = pool.install(|| {
-        to_run
-            .into_par_iter()
-            .map(|(key, site, sha)| {
-                let wid = next_wid.fetch_add(1, Ordering::Relaxed);
-                let outcome = execute_single_mutant(&model.root, &site, &test_cmd, timeout, wid);
-                (key, site, sha, outcome)
-            })
-            .collect()
-    });
-
-    // Clean up empty `.codeknife/workers` parent dir if left over.
-    let _ = std::fs::remove_dir(model.root.join(".codeknife").join("workers"));
-
+fn summarize_results(
+    results: Vec<(String, MutationSite, String, MutantOutcome)>,
+    cache: &mut MutateCache,
+    (total_sites, cached_killed, skipped_uncovered): (usize, usize, usize),
+) -> MutateResult {
     let mut findings = Vec::new();
-    let mut killed = 0usize;
-    let mut survived = 0usize;
+    let (mut killed, mut survived) = (0usize, 0usize);
     let executed = results.len();
-
     for (key, site, sha, outcome) in results {
         cache.entries.insert(
             key,
@@ -194,37 +277,11 @@ pub fn analyze(
             MutantOutcome::Killed | MutantOutcome::Timeout => killed += 1,
             MutantOutcome::Survived => {
                 survived += 1;
-                findings.push(
-                    Finding::new(
-                        "CK_MUTATE_SURVIVOR",
-                        Blade::Mutate,
-                        Severity::Error,
-                        Span::lines(&site.file, site.line, site.line).with_symbol(&site.fn_symbol),
-                        format!("mutant survived in `{}`: {}", site.fn_symbol, site.description),
-                        format!(
-                            "Add a test verifying behavior around `{}` -> `{}` so this mutant fails tests.",
-                            site.original, site.replacement
-                        ),
-                    )
-                    .with_impact(85.0),
-                );
+                findings.push(survivor_finding(&site));
             }
         }
     }
-
-    if !opts.no_cache {
-        cache.save(&model.root)?;
-    }
-
-    let total_killed = killed + cached_killed;
-    let score_denom = total_killed + survived;
-    let score_pct = if score_denom == 0 {
-        100.0
-    } else {
-        (total_killed as f64 / score_denom as f64) * 100.0
-    };
-
-    Ok(MutateResult {
+    MutateResult {
         findings,
         total_sites,
         executed,
@@ -232,106 +289,42 @@ pub fn analyze(
         survived,
         cached_killed,
         skipped_uncovered,
-        notes: vec![format!(
-            "mutation score: {score_pct:.1}% ({killed} killed, {cached_killed} cached, {survived} survived, {skipped_uncovered} uncovered skipped)"
-        )],
-    })
+        notes: Vec::new(),
+    }
 }
 
-fn select_target_functions(
-    model: &CodeModel,
-    cfg: &Config,
-    changed_files: Option<&BTreeSet<String>>,
-    cov: Option<&CoverageReport>,
-    opts: &MutateOptions,
-) -> HashMap<String, String> {
-    let mut scored: Vec<(f64, String, String)> = Vec::new();
-    for item in &model.items {
-        if item.is_test || !matches!(item.kind, ItemKind::Function | ItemKind::Method) {
-            continue;
-        }
-        let file = model.file(item.file);
-        if file.is_test_file {
-            continue;
-        }
-        if let Some(filter) = changed_files
-            && !filter.contains(&file.path)
-        {
-            continue;
-        }
-        let cc = item.metrics.cyclomatic.max(1) as f64;
-        let c_frac = cov
-            .and_then(|rep| rep.lookup(&file.path))
-            .and_then(|fc| fc.function_coverage(item.start_line, item.end_line))
-            .unwrap_or(0.0);
-        let crap = cc * cc * (1.0 - c_frac).powi(3) + cc;
-        scored.push((crap, item.qual_name.clone(), item.body_sha256.clone()));
-    }
-
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let limit = if changed_files.is_some() && opts.top_crap.is_none() {
-        scored.len()
-    } else {
-        opts.top_crap.unwrap_or(cfg.mutate.top_crap)
-    };
-
-    scored
-        .into_iter()
-        .take(limit)
-        .map(|(_, sym, sha)| (sym, sha))
-        .collect()
-}
-
-fn resolve_test_command(model: &CodeModel, cfg: &Config, opts: &MutateOptions) -> Result<String> {
-    if let Some(cmd) = &opts.test_command {
-        return Ok(cmd.clone());
-    }
-    if let Some(cmd) = &cfg.mutate.test_command {
-        return Ok(cmd.clone());
-    }
-    let mut counts: BTreeMap<codeknife_core::model::Language, usize> = BTreeMap::new();
-    for f in &model.files {
-        *counts.entry(f.language).or_insert(0) += 1;
-    }
-    if let Some((&dominant, _)) = counts.iter().max_by_key(|(_, c)| *c)
-        && let Some(spec) = adapter_for(dominant).test_runner_defaults(&model.root)
-    {
-        return Ok(spec.command);
-    }
-    bail!(
-        "no test command discovered; pass `--test-command` or configure `[mutate]` in codeknife.toml"
+fn survivor_finding(site: &MutationSite) -> Finding {
+    Finding::new(
+        "CK_MUTATE_SURVIVOR",
+        Blade::Mutate,
+        Severity::Error,
+        Span::lines(&site.file, site.line, site.line).with_symbol(&site.fn_symbol),
     )
+    .with_advice(
+        format!(
+            "mutant survived in `{}`: {}",
+            site.fn_symbol, site.description
+        ),
+        format!(
+            "Add a test verifying behavior around `{}` -> `{}` so this mutant fails tests.",
+            site.original, site.replacement
+        ),
+    )
+    .with_impact(85.0)
 }
 
-fn execute_single_mutant(
-    repo_root: &std::path::Path,
-    site: &MutationSite,
-    test_cmd: &str,
-    timeout: Duration,
-    worker_id: usize,
-) -> MutantOutcome {
-    let Ok(ws) = WorkerWorkspace::create(repo_root, worker_id) else {
-        return MutantOutcome::Survived;
+fn format_score_note(res: &MutateResult) -> String {
+    let total_killed = res.killed + res.cached_killed;
+    let denom = total_killed + res.survived;
+    let pct = if denom == 0 {
+        100.0
+    } else {
+        (total_killed as f64 / denom as f64) * 100.0
     };
-    let target_file = ws.dir.join(&site.file);
-    let Ok(src) = std::fs::read_to_string(&target_file) else {
-        return MutantOutcome::Survived;
-    };
-    if site.end_byte > src.len() || site.start_byte > site.end_byte {
-        return MutantOutcome::Survived;
-    }
-    let mut mutated = src;
-    mutated.replace_range(site.start_byte..site.end_byte, &site.replacement);
-    if std::fs::write(&target_file, mutated).is_err() {
-        return MutantOutcome::Survived;
-    }
-
-    match run_test_with_timeout(&ws.dir, test_cmd, timeout) {
-        Ok((CommandStatus::Passed, _)) => MutantOutcome::Survived,
-        Ok((CommandStatus::Failed, _)) => MutantOutcome::Killed,
-        Ok((CommandStatus::TimedOut, _)) => MutantOutcome::Timeout,
-        Err(_) => MutantOutcome::Survived,
-    }
+    format!(
+        "mutation score: {pct:.1}% ({} killed, {} cached, {} survived, {} uncovered skipped)",
+        res.killed, res.cached_killed, res.survived, res.skipped_uncovered
+    )
 }
 
 #[cfg(test)]
@@ -381,7 +374,6 @@ mod tests {
                 .any(|f| f.rule == "CK_MUTATE_SURVIVOR")
         );
 
-        // Second run with unchanged functions should reuse cached kills.
         let second = analyze(&model, &cfg, None, &opts).unwrap();
         assert_eq!(second.cached_killed, first.killed);
     }

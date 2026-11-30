@@ -1,12 +1,17 @@
 //! Blade 10: Reverse-BFS transitive caller cone & cross-boundary SQL/HTTP/env/wire contract blast radius.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+mod graph;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 use codeknife_core::finding::{AsciiPicture, Blade, Finding, RelatedSpan, Severity, Span};
 use codeknife_core::graph::Graph;
-use codeknife_core::model::{
-    BoundaryKind, BoundaryToken, CodeModel, Item, ItemId, ItemKind, RefKind,
+use codeknife_core::model::{BoundaryKind, BoundaryToken, CodeModel, Item, ItemId, ItemKind};
+
+use self::graph::{
+    ContractKeyIndex, TargetSpec, index_contracts, index_contracts_by_item, index_test_callers,
+    reverse_bfs_with_tests, select_targets,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -40,369 +45,272 @@ pub fn analyze(
     opts: &BlastOptions,
 ) -> Result<BlastResult> {
     let mut res = BlastResult::default();
-    let contracts_by_key = index_contracts(model);
-    let contracts_by_item = index_contracts_by_item(model);
-    let test_inbound = index_test_callers(model);
-
-    let targets = select_targets(
-        model,
-        graph,
+    let spec = TargetSpec {
         changed_files,
-        opts.symbol.as_deref(),
-        &mut res.notes,
-    );
+        requested_symbol: opts.symbol.as_deref(),
+    };
+    let targets = select_targets(model, graph, &spec, &mut res.notes);
     if targets.is_empty() && opts.symbol.is_some() {
         return Ok(res);
     }
-
-    let explicit_mode = opts.symbol.is_some() || changed_files.is_some();
-
+    let analyzer = BlastAnalyzer {
+        model,
+        graph,
+        contracts_by_key: index_contracts(model),
+        contracts_by_item: index_contracts_by_item(model),
+        test_inbound: index_test_callers(model),
+        explicit_mode: opts.symbol.is_some() || changed_files.is_some(),
+    };
     for target_id in targets {
-        let target = model.item(target_id);
-        let file = model.file(target.file);
-        let (cone_ids, test_ids) = reverse_bfs_with_tests(graph, &test_inbound, target_id);
+        analyzer.evaluate_target(target_id, &mut res);
+    }
+    Ok(res)
+}
 
-        let mut upstream_callers = 0usize;
-        let mut affected_files = BTreeSet::new();
-        affected_files.insert(file.path.clone());
-        let mut entrypoints = BTreeSet::new();
-        let mut tests = BTreeSet::new();
-        let mut evidence = Vec::new();
+struct BlastAnalyzer<'a> {
+    model: &'a CodeModel,
+    graph: &'a Graph,
+    contracts_by_key: ContractKeyIndex<'a>,
+    contracts_by_item: HashMap<ItemId, Vec<&'a BoundaryToken>>,
+    test_inbound: HashMap<ItemId, Vec<ItemId>>,
+    explicit_mode: bool,
+}
 
-        for &tid in &test_ids {
-            let t_item = model.item(tid);
-            let t_file = model.file(t_item.file);
-            tests.insert(t_item.qual_name.clone());
-            if evidence.len() < 10 {
-                evidence.push(RelatedSpan {
-                    file: t_file.path.clone(),
+impl BlastAnalyzer<'_> {
+    fn evaluate_target(&self, target_id: ItemId, res: &mut BlastResult) {
+        let target = self.model.item(target_id);
+        let target_file = &self.model.file(target.file).path;
+        let (cone_ids, test_ids) =
+            reverse_bfs_with_tests(self.graph, &self.test_inbound, target_id);
+        let mut acc = ConeAcc::new(target_file);
+        self.collect_test_coverage(&test_ids, &mut acc);
+        self.collect_caller_cone(target_id, &target.name, &cone_ids, &mut acc);
+        let (boundary_hits, contract_spans) = self.collect_contract_hits(&cone_ids);
+        let cone = BlastCone {
+            symbol: target.qual_name.clone(),
+            file: target_file.clone(),
+            upstream_callers: acc.upstream_callers,
+            affected_files: acc.affected_files.len(),
+            entrypoints: acc.entrypoints.into_iter().collect(),
+            tests: acc.tests.into_iter().collect(),
+            boundary_hits: boundary_hits.into_iter().collect(),
+        };
+        if self.should_emit_impact(&cone) {
+            res.findings
+                .push(self.impact_finding(target, target_file, &cone, acc.evidence));
+        }
+        if !contract_spans.is_empty() {
+            res.findings
+                .push(self.contract_finding(target, target_file, &cone, contract_spans));
+        }
+        res.symbol_cones.insert(target.qual_name.clone(), cone);
+    }
+
+    fn collect_test_coverage(&self, test_ids: &[ItemId], acc: &mut ConeAcc) {
+        for &tid in test_ids {
+            let t_item = self.model.item(tid);
+            let t_path = &self.model.file(t_item.file).path;
+            acc.tests.insert(t_item.qual_name.clone());
+            if acc.evidence.len() < 10 {
+                acc.evidence.push(RelatedSpan {
+                    file: t_path.clone(),
                     line: t_item.start_line,
                     label: format!("covering test: {}", t_item.qual_name),
                 });
             }
         }
+    }
 
-        for &id in &cone_ids {
-            let item = model.item(id);
-            let item_file = model.file(item.file);
-            affected_files.insert(item_file.path.clone());
+    fn collect_caller_cone(
+        &self,
+        target_id: ItemId,
+        target_name: &str,
+        cone_ids: &[ItemId],
+        acc: &mut ConeAcc,
+    ) {
+        for &id in cone_ids {
+            let item = self.model.item(id);
+            let item_file = self.model.file(item.file);
+            acc.affected_files.insert(item_file.path.clone());
             if id != target_id {
-                upstream_callers += 1;
+                acc.upstream_callers += 1;
             }
             if item.is_test || item_file.is_test_file {
-                tests.insert(item.qual_name.clone());
+                acc.tests.insert(item.qual_name.clone());
             } else if item.is_entrypoint
                 || matches!(item.kind, ItemKind::Route)
                 || (item_file.is_entry_file && id != target_id)
             {
-                entrypoints.insert(item.qual_name.clone());
-                if evidence.len() < 8 {
-                    evidence.push(RelatedSpan {
-                        file: item_file.path.clone(),
-                        line: item.start_line,
-                        label: format!("entrypoint reaches {} via caller cone", target.name),
-                    });
-                }
-            } else if id != target_id && evidence.len() < 8 {
-                evidence.push(RelatedSpan {
-                    file: item_file.path.clone(),
-                    line: item.start_line,
-                    label: format!("caller: {}", item.qual_name),
+                acc.entrypoints.insert(item.qual_name.clone());
+                acc.push_evidence(
+                    &item_file.path,
+                    item.start_line,
+                    format!("entrypoint reaches {target_name} via caller cone"),
+                );
+            } else if id != target_id {
+                acc.push_evidence(
+                    &item_file.path,
+                    item.start_line,
+                    format!("caller: {}", item.qual_name),
+                );
+            }
+        }
+    }
+
+    fn collect_contract_hits(&self, cone_ids: &[ItemId]) -> (BTreeSet<String>, Vec<RelatedSpan>) {
+        let mut hits = BTreeSet::new();
+        let mut spans = Vec::new();
+        for &id in cone_ids {
+            for tok in self.contracts_by_item.get(&id).into_iter().flatten() {
+                self.record_token_peers(tok, &mut hits, &mut spans);
+            }
+        }
+        (hits, spans)
+    }
+
+    fn record_token_peers(
+        &self,
+        tok: &BoundaryToken,
+        hits: &mut BTreeSet<String>,
+        spans: &mut Vec<RelatedSpan>,
+    ) {
+        let Some(peers) = self.contracts_by_key.get(&(tok.kind, tok.token.clone())) else {
+            return;
+        };
+        if peers.len() <= 1 {
+            return;
+        }
+        let peer_langs: BTreeSet<_> = peers
+            .iter()
+            .map(|p| self.model.file(p.file).language)
+            .collect();
+        let label = format!("{}:{}", kind_tag(tok.kind), tok.token);
+        hits.insert(label.clone());
+        for p in peers {
+            let pf = self.model.file(p.file);
+            if (p.file != tok.file || peer_langs.len() > 1) && spans.len() < 10 {
+                spans.push(RelatedSpan {
+                    file: pf.path.clone(),
+                    line: p.line,
+                    label: format!("{label} consumer ({})", pf.language.as_str()),
                 });
             }
         }
-
-        // Cross-language / cross-file boundary tokens touched inside this cone
-        let mut boundary_hits = BTreeSet::new();
-        let mut contract_spans: Vec<RelatedSpan> = Vec::new();
-        for &tid in &test_ids {
-            let t_item = model.item(tid);
-            let t_file = model.file(t_item.file);
-            tests.insert(t_item.qual_name.clone());
-            if evidence.len() < 10 {
-                evidence.push(RelatedSpan {
-                    file: t_file.path.clone(),
-                    line: t_item.start_line,
-                    label: format!("covering test: {}", t_item.qual_name),
-                });
-            }
-        }
-
-        for &id in &cone_ids {
-            if let Some(tokens) = contracts_by_item.get(&id) {
-                for tok in tokens {
-                    if let Some(peers) = contracts_by_key.get(&(tok.kind, tok.token.clone()))
-                        && peers.len() > 1
-                    {
-                        let peer_langs: BTreeSet<_> =
-                            peers.iter().map(|p| model.file(p.file).language).collect();
-                        let label = format!("{}:{}", kind_tag(tok.kind), tok.token);
-                        boundary_hits.insert(label.clone());
-                        for p in peers {
-                            let pf = model.file(p.file);
-                            if (p.file != tok.file || peer_langs.len() > 1)
-                                && contract_spans.len() < 10
-                            {
-                                contract_spans.push(RelatedSpan {
-                                    file: pf.path.clone(),
-                                    line: p.line,
-                                    label: format!("{} consumer ({})", label, pf.language.as_str()),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let cone = BlastCone {
-            symbol: target.qual_name.clone(),
-            file: file.path.clone(),
-            upstream_callers,
-            affected_files: affected_files.len(),
-            entrypoints: entrypoints.iter().cloned().collect(),
-            tests: tests.iter().cloned().collect(),
-            boundary_hits: boundary_hits.iter().cloned().collect(),
-        };
-
-        let should_emit_impact = if explicit_mode {
-            true
-        } else {
-            cone.affected_files >= 4 && (!cone.entrypoints.is_empty() || cone.upstream_callers >= 5)
-        };
-
-        if should_emit_impact {
-            let unguarded_wide_impact =
-                cone.affected_files >= 4 && cone.tests.is_empty() && !target.is_entrypoint;
-            let severity = if unguarded_wide_impact
-                || (explicit_mode && cone.affected_files >= 5 && cone.tests.is_empty())
-            {
-                Severity::Warning
-            } else {
-                Severity::Info
-            };
-            res.findings.push(
-                Finding::new(
-                    "CK_BLAST_IMPACT",
-                    Blade::Blast,
-                    severity,
-                    Span::lines(&file.path, target.start_line, target.end_line)
-                        .with_symbol(&target.qual_name),
-                    format!(
-                        "Blast radius for `{}`: {} upstream caller(s) across {} file(s), {} entrypoint(s), {} test(s)",
-                        target.qual_name,
-                        cone.upstream_callers,
-                        cone.affected_files,
-                        cone.entrypoints.len(),
-                        cone.tests.len()
-                    ),
-                    if cone.tests.is_empty() {
-                        "Add tests covering the affected entrypoints before modifying this symbol."
-                    } else {
-                        "Verify the impacted entrypoints and callers listed in evidence."
-                    },
-                )
-                .with_impact(if severity == Severity::Warning { 74.0 } else { 35.0 })
-                .with_metric(cone.affected_files as f64)
-                .with_picture(AsciiPicture::Bar {
-                    label: "blast".into(),
-                    length: cone.affected_files.clamp(1, 30),
-                    most: 30,
-                })
-                .with_evidence(evidence),
-            );
-        }
-
-        if !contract_spans.is_empty() {
-            let severity = if explicit_mode {
-                Severity::Warning
-            } else {
-                Severity::Info
-            };
-            res.findings.push(
-                Finding::new(
-                    "CK_BLAST_CONTRACT",
-                    Blade::Blast,
-                    severity,
-                    Span::lines(&file.path, target.start_line, target.end_line)
-                        .with_symbol(&target.qual_name),
-                    format!(
-                        "Cross-boundary contract in `{}` touches [{}] shared across {} peer reference(s)",
-                        target.qual_name,
-                        cone.boundary_hits.join(", "),
-                        contract_spans.len()
-                    ),
-                    "Keep producer and cross-file/cross-language contract consumers synchronized.",
-                )
-                .with_impact(if severity == Severity::Warning { 78.0 } else { 40.0 })
-                .with_metric(contract_spans.len() as f64)
-                .with_evidence(contract_spans),
-            );
-        }
-
-        res.symbol_cones.insert(target.qual_name.clone(), cone);
     }
 
-    Ok(res)
-}
-
-fn select_targets(
-    model: &CodeModel,
-    graph: &Graph,
-    changed_files: Option<&BTreeSet<String>>,
-    requested_symbol: Option<&str>,
-    notes: &mut Vec<String>,
-) -> Vec<ItemId> {
-    if let Some(sym) = requested_symbol {
-        let mut matched: Vec<ItemId> = model
-            .items
-            .iter()
-            .filter(|i| matches_symbol(i, sym))
-            .map(|i| i.id)
-            .collect();
-        if matched.is_empty() {
-            notes.push(format!("no symbol matched `{sym}` in codebase model"));
-        }
-        matched.truncate(20);
-        return matched;
+    fn should_emit_impact(&self, cone: &BlastCone) -> bool {
+        self.explicit_mode
+            || (cone.affected_files >= 4
+                && (!cone.entrypoints.is_empty() || cone.upstream_callers >= 5))
     }
 
-    if let Some(filter) = changed_files {
-        let mut ids: Vec<ItemId> = model
-            .items
-            .iter()
-            .filter(|i| {
-                !i.is_test
-                    && matches!(
-                        i.kind,
-                        ItemKind::Function | ItemKind::Method | ItemKind::Route
-                    )
-                    && filter.contains(&model.file(i.file).path)
-            })
-            .map(|i| i.id)
-            .collect();
-        ids.truncate(30);
-        return ids;
-    }
-
-    let mut ranked: Vec<(usize, ItemId)> = model
-        .items
-        .iter()
-        .filter(|i| {
-            !i.is_test
-                && matches!(
-                    i.kind,
-                    ItemKind::Function | ItemKind::Method | ItemKind::Route
-                )
-                && !model.file(i.file).is_test_file
-        })
-        .filter_map(|i| {
-            let deg = graph.inbound_calls.get(&i.id).map(Vec::len).unwrap_or(0);
-            (deg >= 2).then_some((deg, i.id))
-        })
-        .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
-    ranked.into_iter().take(20).map(|(_, id)| id).collect()
-}
-
-fn matches_symbol(item: &Item, query: &str) -> bool {
-    item.name == query
-        || item.qual_name == query
-        || item.qual_name.ends_with(&format!("::{query}"))
-        || item.qual_name.ends_with(&format!(".{query}"))
-        || item.qual_name.ends_with(&format!("/{query}"))
-}
-
-fn index_test_callers(model: &CodeModel) -> HashMap<ItemId, Vec<ItemId>> {
-    let mut map: HashMap<ItemId, Vec<ItemId>> = HashMap::new();
-    for r in &model.references {
-        if r.in_test
-            && r.kind == RefKind::Call
-            && let (Some(caller), Some(target)) = (r.from_item, r.target_item)
+    fn impact_finding(
+        &self,
+        target: &Item,
+        target_file: &str,
+        cone: &BlastCone,
+        evidence: Vec<RelatedSpan>,
+    ) -> Finding {
+        let unguarded = cone.affected_files >= 4 && cone.tests.is_empty() && !target.is_entrypoint;
+        let severity = if unguarded
+            || (self.explicit_mode && cone.affected_files >= 5 && cone.tests.is_empty())
         {
-            map.entry(target).or_default().push(caller);
-        }
+            Severity::Warning
+        } else {
+            Severity::Info
+        };
+        let hint = if cone.tests.is_empty() {
+            "Add tests covering the affected entrypoints before modifying this symbol."
+        } else {
+            "Verify the impacted entrypoints and callers listed in evidence."
+        };
+        Finding::new(
+            "CK_BLAST_IMPACT",
+            Blade::Blast,
+            severity,
+            Span::lines(target_file, target.start_line, target.end_line).with_symbol(&target.qual_name),
+        )
+        .with_advice(
+            format!(
+                "Blast radius for `{}`: {} upstream caller(s) across {} file(s), {} entrypoint(s), {} test(s)",
+                target.qual_name, cone.upstream_callers, cone.affected_files, cone.entrypoints.len(), cone.tests.len()
+            ),
+            hint,
+        )
+        .with_impact(if severity == Severity::Warning { 74.0 } else { 35.0 })
+        .with_metric(cone.affected_files as f64)
+        .with_picture(AsciiPicture::Bar { label: "blast".into(), length: cone.affected_files.clamp(1, 30), most: 30 })
+        .with_evidence(evidence)
     }
-    map
+
+    fn contract_finding(
+        &self,
+        target: &Item,
+        target_file: &str,
+        cone: &BlastCone,
+        contract_spans: Vec<RelatedSpan>,
+    ) -> Finding {
+        let severity = if self.explicit_mode {
+            Severity::Warning
+        } else {
+            Severity::Info
+        };
+        Finding::new(
+            "CK_BLAST_CONTRACT",
+            Blade::Blast,
+            severity,
+            Span::lines(target_file, target.start_line, target.end_line)
+                .with_symbol(&target.qual_name),
+        )
+        .with_advice(
+            format!(
+                "Cross-boundary contract in `{}` touches [{}] shared across {} peer reference(s)",
+                target.qual_name,
+                cone.boundary_hits.join(", "),
+                contract_spans.len()
+            ),
+            "Keep producer and cross-file/cross-language contract consumers synchronized.",
+        )
+        .with_impact(if severity == Severity::Warning {
+            78.0
+        } else {
+            40.0
+        })
+        .with_metric(contract_spans.len() as f64)
+        .with_evidence(contract_spans)
+    }
 }
 
-fn reverse_bfs_with_tests(
-    graph: &Graph,
-    test_inbound: &HashMap<ItemId, Vec<ItemId>>,
-    start: ItemId,
-) -> (Vec<ItemId>, Vec<ItemId>) {
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    let mut order = Vec::new();
-    visited.insert(start);
-    queue.push_back(start);
-
-    while let Some(cur) = queue.pop_front() {
-        order.push(cur);
-        if let Some(callers) = graph.inbound_calls.get(&cur) {
-            for &caller in callers {
-                if visited.insert(caller) {
-                    queue.push_back(caller);
-                }
-            }
-        }
-    }
-
-    let mut test_visited = HashSet::new();
-    let mut tests = Vec::new();
-    for &prod_id in &order {
-        if let Some(callers) = test_inbound.get(&prod_id) {
-            for &tc in callers {
-                if test_visited.insert(tc) {
-                    tests.push(tc);
-                }
-            }
-        }
-    }
-    (order, tests)
+struct ConeAcc {
+    affected_files: BTreeSet<String>,
+    upstream_callers: usize,
+    entrypoints: BTreeSet<String>,
+    tests: BTreeSet<String>,
+    evidence: Vec<RelatedSpan>,
 }
 
-fn index_contracts(model: &CodeModel) -> HashMap<(BoundaryKind, String), Vec<&BoundaryToken>> {
-    let mut map: HashMap<(BoundaryKind, String), Vec<&BoundaryToken>> = HashMap::new();
-    for tok in &model.contracts {
-        let norm = tok.token.trim().to_ascii_lowercase();
-        if norm.is_empty() {
-            continue;
-        }
-        map.entry((tok.kind, norm)).or_default().push(tok);
-    }
-    map
-}
-
-fn index_contracts_by_item(model: &CodeModel) -> HashMap<ItemId, Vec<&BoundaryToken>> {
-    let mut items_by_file: HashMap<_, Vec<&Item>> = HashMap::new();
-    for item in &model.items {
-        if matches!(
-            item.kind,
-            ItemKind::Function | ItemKind::Method | ItemKind::Route | ItemKind::Test
-        ) {
-            items_by_file.entry(item.file).or_default().push(item);
+impl ConeAcc {
+    fn new(target_file: &str) -> Self {
+        let mut affected_files = BTreeSet::new();
+        affected_files.insert(target_file.to_string());
+        Self {
+            affected_files,
+            upstream_callers: 0,
+            entrypoints: BTreeSet::new(),
+            tests: BTreeSet::new(),
+            evidence: Vec::new(),
         }
     }
 
-    let mut map: HashMap<ItemId, Vec<&BoundaryToken>> = HashMap::new();
-    for tok in &model.contracts {
-        if let Some(item_id) = tok.item {
-            map.entry(item_id).or_default().push(tok);
-            continue;
-        }
-        if let Some(candidates) = items_by_file.get(&tok.file) {
-            // Pick the innermost enclosing callable containing `tok.line`.
-            let best = candidates
-                .iter()
-                .filter(|item| tok.line >= item.start_line && tok.line <= item.end_line)
-                .min_by_key(|item| item.end_line.saturating_sub(item.start_line));
-            if let Some(item) = best {
-                map.entry(item.id).or_default().push(tok);
-            }
+    fn push_evidence(&mut self, file: &str, line: usize, label: String) {
+        if self.evidence.len() < 8 {
+            self.evidence.push(RelatedSpan {
+                file: file.to_string(),
+                line,
+                label,
+            });
         }
     }
-    map
 }
 
 fn kind_tag(kind: BoundaryKind) -> &'static str {

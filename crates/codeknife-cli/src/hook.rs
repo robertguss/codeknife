@@ -64,40 +64,46 @@ pub fn classify_hook_event(raw_json: &str) -> Result<HookDecision> {
 fn classify_bash(cmd: &str) -> HookDecision {
     let lower = cmd.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split_whitespace().collect();
-
-    if tokens.contains(&"--no-verify") || tokens.contains(&"-n") && lower.contains("git commit") {
-        return HookDecision::Deny(
-            "codeknife: skipping git hooks (`--no-verify`) is blocked for agents. Fix reported quality findings and commit normally."
-                .into(),
-        );
+    if let Some(decision) = check_hook_bypass(&lower, &tokens) {
+        return decision;
     }
-
-    if lower.contains("core.hookspath") || lower.contains(".git/hooks") {
-        return HookDecision::Deny(
-            "codeknife: modifying or redirecting `.git/hooks` (`core.hooksPath`) is blocked for agents."
-                .into(),
-        );
-    }
-
-    if lower.contains("git commit-tree") || lower.contains("git update-ref") {
-        return HookDecision::Deny(
-            "codeknife: low-level plumbing commands (`commit-tree` / `update-ref`) bypass quality hooks and are blocked."
-                .into(),
-        );
-    }
-
-    if (lower.contains("rm ") || lower.contains("mv ") || lower.contains("truncate "))
-        && (lower.contains("codeknife.toml")
-            || lower.contains("codeknife.baseline")
-            || lower.contains("arch.toml"))
-    {
+    if is_config_tamper(&lower) {
         return HookDecision::Deny(
             "codeknife: deleting or tampering with quality-gate configs (`codeknife.toml`, `codeknife.baseline`, `arch.toml`) is blocked."
                 .into(),
         );
     }
-
     HookDecision::Allow
+}
+
+fn check_hook_bypass(lower: &str, tokens: &[&str]) -> Option<HookDecision> {
+    if tokens.contains(&"--no-verify") || (tokens.contains(&"-n") && lower.contains("git commit")) {
+        return Some(HookDecision::Deny(
+            "codeknife: skipping git hooks (`--no-verify`) is blocked for agents. Fix reported quality findings and commit normally."
+                .into(),
+        ));
+    }
+    if lower.contains("core.hookspath") || lower.contains(".git/hooks") {
+        return Some(HookDecision::Deny(
+            "codeknife: modifying or redirecting `.git/hooks` (`core.hooksPath`) is blocked for agents."
+                .into(),
+        ));
+    }
+    if lower.contains("git commit-tree") || lower.contains("git update-ref") {
+        return Some(HookDecision::Deny(
+            "codeknife: low-level plumbing commands (`commit-tree` / `update-ref`) bypass quality hooks and are blocked."
+                .into(),
+        ));
+    }
+    None
+}
+
+fn is_config_tamper(lower: &str) -> bool {
+    let destructive = lower.contains("rm ") || lower.contains("mv ") || lower.contains("truncate ");
+    let target = lower.contains("codeknife.toml")
+        || lower.contains("codeknife.baseline")
+        || lower.contains("arch.toml");
+    destructive && target
 }
 
 fn classify_file_write(raw_path: &str) -> HookDecision {

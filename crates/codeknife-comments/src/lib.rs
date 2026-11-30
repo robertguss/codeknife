@@ -1,6 +1,7 @@
 //! Blade 1: Deterministic Comment & Suppression Reaper (`codeknife comments`).
 
 pub mod classify;
+mod heuristics;
 pub mod strip;
 
 use std::collections::BTreeSet;
@@ -8,10 +9,10 @@ use std::collections::BTreeSet;
 use anyhow::Result;
 use codeknife_core::config::Config;
 use codeknife_core::finding::{Blade, Finding, Severity, Span};
-use codeknife_core::model::{CodeModel, SuppressionKind};
+use codeknife_core::model::{CodeModel, RawComment, SourceFile, SuppressionKind};
 use rayon::prelude::*;
 
-use crate::classify::{CommentClass, classify_comment};
+use crate::classify::{ClassifyRequest, CommentClass, classify_comment};
 use crate::strip::{apply_edits_verified, plan_strip_edits};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -36,131 +37,177 @@ pub fn analyze(
     changed_files: Option<&BTreeSet<String>>,
     opts: CommentsOptions,
 ) -> Result<CommentsResult> {
-    let per_file: Vec<(Vec<Finding>, usize, usize, Option<String>)> = model
+    let per_file: Vec<FileCommentOutcome> = model
         .files
         .par_iter()
         .filter(|f| changed_files.is_none_or(|s| s.contains(&f.path)))
-        .map(|file| {
-            let mut findings = Vec::new();
-            let mut strippable_comments = Vec::new();
+        .map(|file| process_file(model, file, cfg, opts))
+        .collect();
+    Ok(aggregate_outcomes(per_file, opts))
+}
 
-            for c in &file.comments {
-                let classified = classify_comment(c, file.language, &file.path, cfg, opts.strip_pub_docs);
-                match classified.class {
-                    CommentClass::Keep => {}
-                    CommentClass::ApologySermon => {
-                        let mut span = Span::lines(&file.path, c.start_line, c.end_line);
-                        if let Some(sym) = &c.enclosing_symbol {
-                            span = span.with_symbol(sym.clone());
-                        }
-                        findings.push(
-                            Finding::new(
-                                "CK_CMT_APOLOGY",
-                                Blade::Comments,
-                                Severity::Warning,
-                                span,
-                                "MUST-RESHAPE: workaround/apology comment found",
-                                "Refactor the underlying function/type or encode this constraint as a type/test, then delete the comment.",
-                            )
-                            .with_impact(65.0),
-                        );
-                    }
-                    CommentClass::Narration
-                    | CommentClass::Banner
-                    | CommentClass::Corpse
-                    | CommentClass::AiResidue => {
-                        let rule = match classified.class {
-                            CommentClass::Narration => "CK_CMT_NARRATION",
-                            CommentClass::Banner => "CK_CMT_BANNER",
-                            CommentClass::Corpse => "CK_CMT_CORPSE",
-                            CommentClass::AiResidue => "CK_CMT_AI_RESIDUE",
-                            _ => "CK_CMT_SLOP",
-                        };
-                        let sev = if classified.class == CommentClass::Corpse {
-                            Severity::Warning
-                        } else {
-                            Severity::Info
-                        };
-                        let mut span = Span::lines(&file.path, c.start_line, c.end_line)
-                            .with_bytes(c.start_byte, c.end_byte);
-                        if let Some(sym) = &c.enclosing_symbol {
-                            span = span.with_symbol(sym.clone());
-                        }
-                        strippable_comments.push(c);
-                        findings.push(
-                            Finding::new(
-                                rule,
-                                Blade::Comments,
-                                sev,
-                                span,
-                                format!("strippable comment: {}", classified.reason),
-                                "Run `codeknife comments --strip --write` to remove safely.",
-                            )
-                            .with_impact(25.0),
-                        );
-                    }
-                }
-            }
+struct FileCommentOutcome {
+    findings: Vec<Finding>,
+    strippable_count: usize,
+    modified: usize,
+    note: Option<String>,
+}
 
-            // Escalate inline lint/type suppressions into MUST-RESHAPE triage dossier.
-            for sup in &file.suppressions {
-                let sev = if sup.kind == SuppressionKind::Safety {
-                    Severity::Warning
-                } else {
-                    Severity::Info
-                };
-                let mut span = Span::lines(&file.path, sup.line, sup.line);
-                if let Some(sym) = &sup.enclosing_symbol {
-                    span = span.with_symbol(sym.clone());
-                }
-                findings.push(
-                    Finding::new(
-                        "CK_CMT_SUPPRESSION",
-                        Blade::Comments,
-                        sev,
-                        span,
-                        format!("MUST-RESHAPE: `{}` lint/type suppression", sup.marker),
-                        "Fix the underlying type or lint warning instead of suppressing it.",
-                    )
-                    .with_impact(if sup.kind == SuppressionKind::Safety { 70.0 } else { 35.0 }),
+fn process_file(
+    model: &CodeModel,
+    file: &SourceFile,
+    cfg: &Config,
+    opts: CommentsOptions,
+) -> FileCommentOutcome {
+    let mut scanner = FileCommentScanner {
+        file,
+        cfg,
+        opts,
+        strippable: Vec::new(),
+        findings: Vec::new(),
+    };
+    for c in &file.comments {
+        scanner.inspect(c);
+    }
+    push_suppression_findings(file, &mut scanner.findings);
+    let strip_count = scanner.strippable.len();
+    let (modified, note) = maybe_strip_file(model, file, &scanner.strippable, opts);
+    FileCommentOutcome {
+        findings: scanner.findings,
+        strippable_count: strip_count,
+        modified,
+        note,
+    }
+}
+
+struct FileCommentScanner<'a> {
+    file: &'a SourceFile,
+    cfg: &'a Config,
+    opts: CommentsOptions,
+    strippable: Vec<&'a RawComment>,
+    findings: Vec<Finding>,
+}
+
+impl<'a> FileCommentScanner<'a> {
+    fn inspect(&mut self, c: &'a RawComment) {
+        let req = ClassifyRequest {
+            comment: c,
+            lang: self.file.language,
+            path: &self.file.path,
+            cfg: self.cfg,
+            strip_pub_docs: self.opts.strip_pub_docs,
+        };
+        let classified = classify_comment(&req);
+        let mut span = Span::lines(&self.file.path, c.start_line, c.end_line);
+        if let Some(sym) = &c.enclosing_symbol {
+            span = span.with_symbol(sym.clone());
+        }
+        match classified.class {
+            CommentClass::Keep => {}
+            CommentClass::ApologySermon => {
+                let msg = "MUST-RESHAPE: workaround/apology comment found";
+                let hint = "Refactor the underlying function/type or encode this constraint as a type/test, then delete the comment.";
+                self.findings.push(
+                    Finding::new("CK_CMT_APOLOGY", Blade::Comments, Severity::Warning, span)
+                        .with_advice(msg, hint)
+                        .with_impact(65.0),
                 );
             }
-
-            let strip_count = strippable_comments.len();
-            let mut modified = 0usize;
-            let mut note = None;
-
-            if opts.strip && !strippable_comments.is_empty() {
-                let edits = plan_strip_edits(&file.path, &file.source, &strippable_comments);
-                if opts.write {
-                    match apply_edits_verified(file.language, &file.path, &file.source, &edits) {
-                        Ok(updated) => {
-                            let abs = model.root.join(&file.path);
-                            if std::fs::write(&abs, updated).is_ok() {
-                                modified = 1;
-                            }
-                        }
-                        Err(err) => {
-                            note = Some(err);
-                        }
-                    }
-                }
+            CommentClass::Narration
+            | CommentClass::Banner
+            | CommentClass::Corpse
+            | CommentClass::AiResidue => {
+                self.strippable.push(c);
+                let f = strippable_comment_finding(
+                    classified.class,
+                    &classified.reason,
+                    span.with_bytes(c.start_byte, c.end_byte),
+                );
+                self.findings.push(f);
             }
+        }
+    }
+}
 
-            (findings, strip_count, modified, note)
-        })
-        .collect();
+fn strippable_comment_finding(class: CommentClass, reason: &str, span: Span) -> Finding {
+    let rule = match class {
+        CommentClass::Narration => "CK_CMT_NARRATION",
+        CommentClass::Banner => "CK_CMT_BANNER",
+        CommentClass::Corpse => "CK_CMT_CORPSE",
+        CommentClass::AiResidue => "CK_CMT_AI_RESIDUE",
+        _ => "CK_CMT_SLOP",
+    };
+    let sev = if class == CommentClass::Corpse {
+        Severity::Warning
+    } else {
+        Severity::Info
+    };
+    Finding::new(rule, Blade::Comments, sev, span)
+        .with_advice(
+            format!("strippable comment: {reason}"),
+            "Run `codeknife comments --strip --write` to remove safely.",
+        )
+        .with_impact(25.0)
+}
 
+fn push_suppression_findings(file: &SourceFile, findings: &mut Vec<Finding>) {
+    for sup in &file.suppressions {
+        let sev = if sup.kind == SuppressionKind::Safety {
+            Severity::Warning
+        } else {
+            Severity::Info
+        };
+        let mut span = Span::lines(&file.path, sup.line, sup.line);
+        if let Some(sym) = &sup.enclosing_symbol {
+            span = span.with_symbol(sym.clone());
+        }
+        findings.push(
+            Finding::new("CK_CMT_SUPPRESSION", Blade::Comments, sev, span)
+                .with_advice(
+                    format!("MUST-RESHAPE: `{}` lint/type suppression", sup.marker),
+                    "Fix the underlying type or lint warning instead of suppressing it.",
+                )
+                .with_impact(if sup.kind == SuppressionKind::Safety {
+                    70.0
+                } else {
+                    35.0
+                }),
+        );
+    }
+}
+
+fn maybe_strip_file(
+    model: &CodeModel,
+    file: &SourceFile,
+    strippable: &[&RawComment],
+    opts: CommentsOptions,
+) -> (usize, Option<String>) {
+    if !opts.strip || !opts.write || strippable.is_empty() {
+        return (0, None);
+    }
+    let edits = plan_strip_edits(&file.path, &file.source, strippable);
+    match apply_edits_verified(file.language, &file.path, &file.source, &edits) {
+        Ok(updated) => {
+            if std::fs::write(model.root.join(&file.path), updated).is_ok() {
+                (1, None)
+            } else {
+                (0, None)
+            }
+        }
+        Err(err) => (0, Some(err)),
+    }
+}
+
+fn aggregate_outcomes(per_file: Vec<FileCommentOutcome>, opts: CommentsOptions) -> CommentsResult {
     let mut res = CommentsResult::default();
-    for (f, sc, m, n) in per_file {
-        res.findings.extend(f);
-        res.strippable_count += sc;
-        res.files_modified += m;
-        if let Some(note) = n {
+    for out in per_file {
+        res.findings.extend(out.findings);
+        res.strippable_count += out.strippable_count;
+        res.files_modified += out.modified;
+        if let Some(note) = out.note {
             res.notes.push(note);
         }
     }
-
     if opts.strip && !opts.write && res.strippable_count > 0 {
         res.notes.push(format!(
             "dry-run: {} strippable comment(s) detected; pass `--write` to apply edits",
@@ -172,8 +219,7 @@ pub fn analyze(
             res.files_modified
         ));
     }
-
-    Ok(res)
+    res
 }
 
 #[cfg(test)]
@@ -252,5 +298,35 @@ pub fn add(a: i32, b: i32) -> i32 {
         )
         .unwrap();
         assert!(!reparsed.root_node().has_error());
+    }
+
+    #[test]
+    fn preserves_regular_inline_comments_and_prose_examples() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        std::fs::write(dir.path().join("go.mod"), "module example.com/c\ngo 1.22\n").unwrap();
+        std::fs::write(
+            dir.path().join("pkg/main.go"),
+            r#"package main
+func main() {
+    // The HTTP Server
+    _ = 1
+    // e.g. Server{Addr: "localhost:8080"} or fn()
+    _ = 2
+}
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::default();
+        let model = build_code_model(dir.path(), &cfg).unwrap();
+        let res = analyze(&model, &cfg, None, CommentsOptions::default()).unwrap();
+        assert!(
+            !res.findings
+                .iter()
+                .any(|f| f.rule == "CK_CMT_AI_RESIDUE" || f.rule == "CK_CMT_CORPSE"),
+            "unexpected false slop findings: {:?}",
+            res.findings
+        );
     }
 }

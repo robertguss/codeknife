@@ -8,7 +8,7 @@ use codeknife_core::config::{Config, Strictness};
 use codeknife_core::coverage::CoverageReport;
 use codeknife_core::finding::{Blade, Finding, Severity, Span};
 use codeknife_core::ir::FunctionMetric;
-use codeknife_core::model::{CodeModel, ItemKind, Language};
+use codeknife_core::model::{CodeModel, Item, ItemKind, Language, TestUnit};
 
 #[derive(Debug, Clone, Default)]
 pub struct TestsOptions {
@@ -31,54 +31,81 @@ pub fn analyze(
     opts: &TestsOptions,
 ) -> Result<TestsResult> {
     let mut res = TestsResult::default();
-
-    // 1. Test Theater (`scrap`) checks over extracted test units
     evaluate_test_theater(model, cfg, changed_files, &mut res.findings);
 
-    // 2. Coverage + CRAP / Diff-CRAP
     let cov_report = match &opts.coverage_path {
         Some(p) => Some(CoverageReport::load_file(p, &model.root)?),
         None => CoverageReport::discover(&model.root, &cfg.coverage.paths)?,
     };
+    record_cov_note(model, cov_report.as_ref(), &mut res.notes);
 
-    if let Some(ref cov) = cov_report {
-        res.notes.push(format!(
+    let mut scorer = CrapScorer {
+        model,
+        cfg,
+        changed_files,
+        cov_report: cov_report.as_ref(),
+        max_crap: 0.0,
+        saw_crap: false,
+    };
+    scorer.score_all(&mut res);
+    Ok(res)
+}
+
+fn record_cov_note(model: &CodeModel, cov: Option<&CoverageReport>, notes: &mut Vec<String>) {
+    if let Some(c) = cov {
+        notes.push(format!(
             "loaded coverage report ({}, {} files)",
-            cov.format_name,
-            cov.files.len()
+            c.format_name,
+            c.files.len()
         ));
     } else {
-        res.notes.push(suggest_coverage_hint(model));
+        notes.push(suggest_coverage_hint(model));
+    }
+}
+
+struct CrapScorer<'a> {
+    model: &'a CodeModel,
+    cfg: &'a Config,
+    changed_files: Option<&'a BTreeSet<String>>,
+    cov_report: Option<&'a CoverageReport>,
+    max_crap: f64,
+    saw_crap: bool,
+}
+
+impl CrapScorer<'_> {
+    fn score_all(&mut self, res: &mut TestsResult) {
+        for item in &self.model.items {
+            if item.is_test || !matches!(item.kind, ItemKind::Function | ItemKind::Method) {
+                continue;
+            }
+            let file = self.model.file(item.file);
+            if file.is_test_file {
+                continue;
+            }
+            self.score_item(item, &file.path, res);
+        }
+        if self.saw_crap {
+            res.max_crap = Some(self.max_crap);
+        }
     }
 
-    let mut max_crap = 0.0f64;
-    let mut saw_crap = false;
-
-    for item in &model.items {
-        if item.is_test || !matches!(item.kind, ItemKind::Function | ItemKind::Method) {
-            continue;
-        }
-        let file = model.file(item.file);
-        if file.is_test_file {
-            continue;
-        }
+    fn score_item(&mut self, item: &Item, path: &str, res: &mut TestsResult) {
         let cc = item.metrics.cyclomatic.max(1);
-        let cov_frac = cov_report.as_ref().map(|rep| {
-            rep.lookup(&file.path)
+        let cov_frac = self.cov_report.map(|rep| {
+            rep.lookup(path)
                 .and_then(|fc| fc.function_coverage(item.start_line, item.end_line))
                 .unwrap_or(0.0)
         });
         let crap = cov_frac.map(|c| compute_crap(cc, c));
-
-        let mod_qual = model
+        let mod_qual = self
+            .model
             .tree
             .get(item.module)
             .map(|n| n.qual_name.clone())
             .unwrap_or_default();
-
         res.function_metrics.push(FunctionMetric {
             qual_name: item.qual_name.clone(),
-            file: file.path.clone(),
+            file: path.to_string(),
             module: mod_qual,
             start_line: item.start_line,
             end_line: item.end_line,
@@ -92,71 +119,51 @@ pub fn analyze(
             mutants_uncovered: 0,
             body_sha256: item.body_sha256.clone(),
         });
-
-        if let Some(filter) = changed_files
-            && !filter.contains(&file.path)
-        {
-            continue;
+        if self.changed_files.is_none_or(|f| f.contains(path)) {
+            self.push_item_crap_finding(item, path, (cc, cov_frac, crap), &mut res.findings);
         }
+    }
 
+    fn push_item_crap_finding(
+        &mut self,
+        item: &Item,
+        path: &str,
+        (cc, cov_frac, crap): (usize, Option<f64>, Option<f64>),
+        findings: &mut Vec<Finding>,
+    ) {
+        let span =
+            Span::lines(path, item.start_line, item.end_line).with_symbol(item.qual_name.clone());
         if let (Some(score), Some(c)) = (crap, cov_frac) {
-            saw_crap = true;
-            max_crap = max_crap.max(score);
-            if score > cfg.thresholds.max_crap {
+            self.saw_crap = true;
+            self.max_crap = self.max_crap.max(score);
+            if score > self.cfg.thresholds.max_crap {
                 let sev = if score >= 30.0 {
                     Severity::Error
                 } else {
                     Severity::Warning
                 };
-                res.findings.push(
-                    Finding::new(
-                        "CK_TEST_HIGH_CRAP",
-                        Blade::Tests,
-                        sev,
-                        Span::lines(&file.path, item.start_line, item.end_line)
-                            .with_symbol(item.qual_name.clone()),
-                        format!(
-                            "`{}` CRAP score is {score:.1} (CC={cc}, cov={:.0}%, limit {:.1})",
-                            item.name,
-                            c * 100.0,
-                            cfg.thresholds.max_crap
-                        ),
-                        format!(
-                            "Reduce complexity below {} or add tests covering `{}` to bring CRAP below {:.1}.",
-                            (cc / 2).max(3),
-                            item.name,
-                            cfg.thresholds.max_crap
-                        ),
-                    )
-                    .with_impact((score as f32).min(95.0))
-                    .with_metric(score),
+                findings.push(
+                    Finding::new("CK_TEST_HIGH_CRAP", Blade::Tests, sev, span)
+                        .with_advice(
+                            format!("`{}` CRAP score is {score:.1} (CC={cc}, cov={:.0}%, limit {:.1})", item.name, c * 100.0, self.cfg.thresholds.max_crap),
+                            format!("Reduce complexity below {} or add tests covering `{}` to bring CRAP below {:.1}.", (cc / 2).max(3), item.name, self.cfg.thresholds.max_crap),
+                        )
+                        .with_impact((score as f32).min(95.0))
+                        .with_metric(score),
                 );
             }
-        } else if cc >= 8 {
-            res.findings.push(
-                Finding::new(
-                    "CK_TEST_UNCOVERED_COMPLEXITY",
-                    Blade::Tests,
-                    Severity::Warning,
-                    Span::lines(&file.path, item.start_line, item.end_line)
-                        .with_symbol(item.qual_name.clone()),
-                    format!(
-                        "`{}` has high cyclomatic complexity (CC={cc}) with no coverage report loaded",
-                        item.name
-                    ),
-                    "Split conditional branches into smaller tested functions or supply `--coverage` for CRAP scoring.",
-                )
-                .with_impact(55.0)
-                .with_metric(cc as f64),
+        } else if cc >= 10 {
+            findings.push(
+                Finding::new("CK_TEST_UNCOVERED_COMPLEXITY", Blade::Tests, Severity::Info, span)
+                    .with_advice(
+                        format!("`{}` has high cyclomatic complexity (CC={cc}) with no coverage report loaded", item.name),
+                        "Split conditional branches into smaller tested functions or supply `--coverage` for CRAP scoring.",
+                    )
+                    .with_impact(30.0)
+                    .with_metric(cc as f64),
             );
         }
     }
-
-    if saw_crap {
-        res.max_crap = Some(max_crap);
-    }
-
-    Ok(res)
 }
 
 /// Computes `CRAP = CC^2 * (1 - coverage)^3 + CC`.
@@ -167,112 +174,119 @@ pub fn compute_crap(cc: usize, coverage: f64) -> f64 {
     cc_f * cc_f * uncov + cc_f
 }
 
+struct TestTheaterAuditor<'a> {
+    strict: bool,
+    out: &'a mut Vec<Finding>,
+}
+
+struct TestUnitCtx<'a> {
+    unit: &'a TestUnit,
+    path: &'a str,
+    span: Span,
+}
+
 fn evaluate_test_theater(
     model: &CodeModel,
     cfg: &Config,
     changed_files: Option<&BTreeSet<String>>,
     out: &mut Vec<Finding>,
 ) {
-    let strict = cfg.strictness == Strictness::Strict;
-
-    for t in &model.tests {
-        let file = model.file(t.file);
-        if let Some(filter) = changed_files
-            && !filter.contains(&file.path)
-        {
-            continue;
+    let mut auditor = TestTheaterAuditor {
+        strict: cfg.strictness == Strictness::Strict,
+        out,
+    };
+    for unit in &model.tests {
+        let path = &model.file(unit.file).path;
+        if changed_files.is_none_or(|f| f.contains(path)) {
+            let ctx = TestUnitCtx {
+                unit,
+                path,
+                span: Span::lines(path, unit.start_line, unit.end_line)
+                    .with_symbol(unit.name.clone()),
+            };
+            auditor.audit_unit(&ctx);
         }
-        let span = Span::lines(&file.path, t.start_line, t.end_line).with_symbol(t.name.clone());
+    }
+}
 
-        if t.total_assertions == 0 {
-            out.push(
-                Finding::new(
-                    "CK_TEST_ZERO_ASSERT",
-                    Blade::Tests,
-                    Severity::Error,
-                    span.clone(),
-                    format!("test `{}` executes with zero assertions", t.name),
-                    "Assert concrete observable outputs or side effects through the public interface.",
-                )
-                .with_impact(80.0),
-            );
-        } else if t.weak_assertions == t.total_assertions {
-            out.push(
-                Finding::new(
-                    "CK_TEST_WEAK_ASSERT",
-                    Blade::Tests,
-                    if strict { Severity::Error } else { Severity::Warning },
-                    span.clone(),
-                    format!(
-                        "test `{}` has only weak existence/truthiness assertions ({} weak / {} total)",
-                        t.name, t.weak_assertions, t.total_assertions
-                    ),
-                    "Replace `.is_ok()` / `.toBeDefined()` with assertions checking exact returned values or state changes.",
-                )
-                .with_impact(65.0),
-            );
-        }
-
+impl TestTheaterAuditor<'_> {
+    fn audit_unit(&mut self, ctx: &TestUnitCtx<'_>) {
+        self.check_assertions(ctx);
+        let t = ctx.unit;
         if t.mock_setups >= 3
             && t.mock_assertions >= t.total_assertions.saturating_sub(t.mock_assertions)
         {
-            out.push(
-                Finding::new(
-                    "CK_TEST_MOCK_THEATER",
-                    Blade::Tests,
-                    Severity::Warning,
-                    span.clone(),
-                    format!(
-                        "test `{}` sets up {} mocks and asserts mock calls rather than observable behavior",
-                        t.name, t.mock_setups
-                    ),
-                    "Test real behavior against in-memory fakes/fixtures instead of verifying mock call wiring.",
-                )
-                .with_impact(70.0),
+            self.out.push(
+                Finding::new("CK_TEST_MOCK_THEATER", Blade::Tests, Severity::Warning, ctx.span.clone())
+                    .with_advice(
+                        format!("test `{}` sets up {} mocks and asserts mock calls rather than observable behavior", t.name, t.mock_setups),
+                        "Test real behavior against in-memory fakes/fixtures instead of verifying mock call wiring.",
+                    )
+                    .with_impact(70.0),
             );
         }
-
-        if t.control_flow_branches > 0 {
-            out.push(
-                Finding::new(
-                    "CK_TEST_BRANCHING",
-                    Blade::Tests,
-                    Severity::Warning,
-                    span.clone(),
-                    format!(
-                        "test `{}` contains {} conditional/loop control-flow branch(es)",
-                        t.name, t.control_flow_branches
-                    ),
-                    "Split into deterministic flat test cases or parameterized test tables so assertions never silently skip.",
-                )
-                .with_impact(50.0),
+        if t.control_flow_branches >= 3 {
+            self.out.push(
+                Finding::new("CK_TEST_BRANCHING", Blade::Tests, Severity::Warning, ctx.span.clone())
+                    .with_advice(
+                        format!("test `{}` contains {} conditional/loop control-flow branch(es)", t.name, t.control_flow_branches),
+                        "Split into deterministic flat test cases or parameterized test tables so assertions never silently skip.",
+                    )
+                    .with_impact(50.0),
             );
         }
+        self.check_fragility(ctx);
+    }
 
+    fn check_assertions(&mut self, ctx: &TestUnitCtx<'_>) {
+        let t = ctx.unit;
+        if t.total_assertions == 0 {
+            self.out.push(
+                Finding::new("CK_TEST_ZERO_ASSERT", Blade::Tests, Severity::Error, ctx.span.clone())
+                    .with_advice(
+                        format!("test `{}` executes with zero assertions", t.name),
+                        "Assert concrete observable outputs or side effects through the public interface.",
+                    )
+                    .with_impact(80.0),
+            );
+        } else if t.weak_assertions == t.total_assertions {
+            let sev = if self.strict {
+                Severity::Error
+            } else {
+                Severity::Warning
+            };
+            self.out.push(
+                Finding::new("CK_TEST_WEAK_ASSERT", Blade::Tests, sev, ctx.span.clone())
+                    .with_advice(
+                        format!("test `{}` has only weak existence/truthiness assertions ({} weak / {} total)", t.name, t.weak_assertions, t.total_assertions),
+                        "Replace `.is_ok()` / `.toBeDefined()` with assertions checking exact returned values or state changes.",
+                    )
+                    .with_impact(65.0),
+            );
+        }
+    }
+
+    fn check_fragility(&mut self, ctx: &TestUnitCtx<'_>) {
+        let t = ctx.unit;
         if t.impl_coupled_assertions > 0 {
-            out.push(
-                Finding::new(
-                    "CK_TEST_IMPL_COUPLED",
-                    Blade::Tests,
-                    Severity::Info,
-                    span.clone(),
-                    format!(
-                        "test `{}` asserts implementation details (call counts or brittle error strings)",
-                        t.name
-                    ),
-                    "Assert error variants/codes and observable outputs so refactors do not break tests.",
-                )
-                .with_impact(35.0),
+            self.out.push(
+                Finding::new("CK_TEST_IMPL_COUPLED", Blade::Tests, Severity::Info, ctx.span.clone())
+                    .with_advice(
+                        format!("test `{}` asserts implementation details (call counts or brittle error strings)", t.name),
+                        "Assert error variants/codes and observable outputs so refactors do not break tests.",
+                    )
+                    .with_impact(35.0),
             );
         }
-
         for (ln, msg) in &t.flake_smells {
-            out.push(
+            self.out.push(
                 Finding::new(
                     "CK_TEST_FLAKE_SMELL",
                     Blade::Tests,
                     Severity::Warning,
-                    Span::lines(&file.path, *ln, *ln).with_symbol(t.name.clone()),
+                    Span::lines(ctx.path, *ln, *ln).with_symbol(t.name.clone()),
+                )
+                .with_advice(
                     format!("{msg} in test `{}`", t.name),
                     "Inject deterministic clocks/seeds/channels instead of sleeping or reading wall time.",
                 )
@@ -345,7 +359,11 @@ mod tests {
     fn weak_and_branching() {
         let r: Result<i32, ()> = Ok(branchy(true, true, false, false));
         if r.is_ok() {
-            assert!(r.is_ok());
+            for i in 0..2 {
+                if i == 0 {
+                    assert!(r.is_ok());
+                }
+            }
         }
     }
 }
@@ -369,5 +387,66 @@ mod tests {
         assert!(res.findings.iter().any(|f| f.rule == "CK_TEST_HIGH_CRAP"));
         assert!(compute_crap(5, 1.0) == 5.0);
         assert!(compute_crap(5, 0.0) == 30.0);
+    }
+
+    #[test]
+    fn recognizes_custom_assert_macros_ts_expect_error_should_panic_and_info_uncovered() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("rs/src")).unwrap();
+        std::fs::write(
+            root.join("rs/Cargo.toml"),
+            "[package]\nname=\"tt\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("rs/src/lib.rs"),
+            r#"
+pub fn many_branches(x: i32) -> i32 {
+    match x {
+        1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5,
+        6 => 6, 7 => 7, 8 => 8, 9 => 9, 10 => 10,
+        _ => 0,
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn uses_helper_and_macro() {
+        macro_rules! check { ($a:expr, $b:expr) => { assert_eq!($a, $b); }; }
+        check!(1, 1);
+    }
+    #[test]
+    #[should_panic]
+    fn panics_as_expected() {
+        panic!("boom");
+    }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("ts")).unwrap();
+        std::fs::write(root.join("ts/package.json"), "{\"name\":\"ts-test\"}").unwrap();
+        std::fs::write(
+            root.join("ts/types.test.ts"),
+            "test('compile time', () => {\n  // @ts-expect-error bad input\n  const x: number = 1;\n  [x];\n});\n",
+        )
+        .unwrap();
+
+        let cfg = Config::default();
+        let model = build_code_model(root, &cfg).unwrap();
+        let res = analyze(&model, &cfg, None, &TestsOptions::default()).unwrap();
+        assert!(
+            !res.findings.iter().any(|f| f.rule == "CK_TEST_ZERO_ASSERT"),
+            "unexpected zero-assert findings: {:?}",
+            res.findings
+        );
+        let uncov: Vec<_> = res
+            .findings
+            .iter()
+            .filter(|f| f.rule == "CK_TEST_UNCOVERED_COMPLEXITY")
+            .collect();
+        assert!(!uncov.is_empty());
+        assert!(uncov.iter().all(|f| f.severity == Severity::Info));
     }
 }

@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use codeknife_core::finding::{RunReport, Severity};
+use codeknife_core::finding::{Finding, PrRiskBrief, RunReport, Severity};
 use owo_colors::OwoColorize;
 
 use crate::picture::draw_picture;
@@ -10,109 +10,113 @@ use crate::picture::draw_picture;
 #[must_use]
 pub fn render_human(report: &RunReport, use_color: bool) -> String {
     let mut out = String::new();
-
     for f in &report.findings {
-        let badge = match f.severity {
-            Severity::Error => {
-                if use_color {
-                    format!("error[{}]", f.rule).red().bold().to_string()
-                } else {
-                    format!("error[{}]", f.rule)
-                }
-            }
-            Severity::Warning => {
-                if use_color {
-                    format!("warning[{}]", f.rule).yellow().bold().to_string()
-                } else {
-                    format!("warning[{}]", f.rule)
-                }
-            }
-            Severity::Info => {
-                if use_color {
-                    format!("info[{}]", f.rule).cyan().bold().to_string()
-                } else {
-                    format!("info[{}]", f.rule)
-                }
-            }
-        };
-
-        let _ = writeln!(out, "{badge}: {}", f.message);
-        let sym_suffix = f
-            .location
-            .symbol
-            .as_ref()
-            .map(|s| format!(" ({s})"))
-            .unwrap_or_default();
-        let loc = if f.location.end_line > f.location.start_line {
-            format!(
-                "{}:{}-{}",
-                f.location.file, f.location.start_line, f.location.end_line
-            )
-        } else {
-            format!("{}:{}", f.location.file, f.location.start_line)
-        };
-        let _ = writeln!(out, "  --> {loc}{sym_suffix}");
-
-        for ev in &f.evidence {
-            let _ = writeln!(out, "   = note: {}:{} — {}", ev.file, ev.line, ev.label);
-        }
-        if let Some(pic) = &f.picture {
-            for line in draw_picture(pic, use_color) {
-                let _ = writeln!(out, "{line}");
-            }
-        }
-        let fix_prefix = if use_color {
-            "fix".green().bold().to_string()
-        } else {
-            "fix".to_string()
-        };
-        let _ = writeln!(out, "   = {fix_prefix}: {}\n", f.fix_hint);
+        render_finding(&mut out, f, use_color);
     }
-
-    if !report.loosenings.is_empty() {
-        let hdr = if use_color {
-            "loosening warnings:".yellow().bold().to_string()
-        } else {
-            "loosening warnings:".to_string()
-        };
-        let _ = writeln!(out, "{hdr}");
-        for l in &report.loosenings {
-            let _ = writeln!(out, "  ! {l}");
-        }
-        out.push('\n');
-    }
-
+    render_loosenings(&mut out, &report.loosenings, use_color);
     if let Some(brief) = &report.pr_brief {
-        let _ = writeln!(
-            out,
-            "PR Risk Brief [{}]: {} files across {} dirs | diff_crap_max={:.1} | new_suppressions={} | new_deps={}",
-            brief.review_risk,
-            brief.changed_files,
-            brief.directories_touched,
-            brief.diff_crap_max.unwrap_or(0.0),
-            brief.new_suppressions,
-            brief.new_dependencies
-        );
-        for h in &brief.hotspots {
-            let _ = writeln!(out, "  * inspect first: {h}");
-        }
-        out.push('\n');
+        render_pr_brief(&mut out, brief);
     }
-
     for note in &report.notes {
         let _ = writeln!(out, "note: {note}");
     }
+    render_summary(&mut out, report, use_color);
+    out
+}
 
-    let status = if report.passed {
-        if use_color {
-            "PASS".green().bold().to_string()
-        } else {
-            "PASS".to_string()
+fn render_finding(out: &mut String, f: &Finding, use_color: bool) {
+    let badge = severity_badge(f.severity, &f.rule, use_color);
+    let _ = writeln!(out, "{badge}: {}", f.message);
+    let _ = writeln!(out, "  --> {}", format_location(f));
+
+    for ev in &f.evidence {
+        let _ = writeln!(out, "   = note: {}:{} — {}", ev.file, ev.line, ev.label);
+    }
+    if let Some(pic) = &f.picture {
+        for line in draw_picture(pic, use_color) {
+            let _ = writeln!(out, "{line}");
         }
-    } else if use_color {
-        "FAIL".red().bold().to_string()
+    }
+    let fix = paint_green("fix", use_color);
+    let _ = writeln!(out, "   = {fix}: {}\n", f.fix_hint);
+}
+
+fn severity_badge(sev: Severity, rule: &str, use_color: bool) -> String {
+    let label = format!("{}[{rule}]", sev.as_str());
+    if !use_color {
+        return label;
+    }
+    match sev {
+        Severity::Error => label.red().bold().to_string(),
+        Severity::Warning => label.yellow().bold().to_string(),
+        Severity::Info => label.cyan().bold().to_string(),
+    }
+}
+
+fn paint_green(s: &str, use_color: bool) -> String {
+    if use_color {
+        s.green().bold().to_string()
     } else {
-        "FAIL".to_string()
+        s.to_string()
+    }
+}
+
+fn format_location(f: &Finding) -> String {
+    let sym = f
+        .location
+        .symbol
+        .as_ref()
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+    if f.location.end_line > f.location.start_line {
+        format!(
+            "{}:{}-{}{sym}",
+            f.location.file, f.location.start_line, f.location.end_line
+        )
+    } else {
+        format!("{}:{}{sym}", f.location.file, f.location.start_line)
+    }
+}
+
+fn render_loosenings(out: &mut String, loosenings: &[String], use_color: bool) {
+    if loosenings.is_empty() {
+        return;
+    }
+    let hdr = if use_color {
+        "loosening warnings:".yellow().bold().to_string()
+    } else {
+        "loosening warnings:".to_string()
+    };
+    let _ = writeln!(out, "{hdr}");
+    for l in loosenings {
+        let _ = writeln!(out, "  ! {l}");
+    }
+    out.push('\n');
+}
+
+fn render_pr_brief(out: &mut String, brief: &PrRiskBrief) {
+    let _ = writeln!(
+        out,
+        "PR Risk Brief [{}]: {} files across {} dirs | diff_crap_max={:.1} | new_suppressions={} | new_deps={}",
+        brief.review_risk,
+        brief.changed_files,
+        brief.directories_touched,
+        brief.diff_crap_max.unwrap_or(0.0),
+        brief.new_suppressions,
+        brief.new_dependencies
+    );
+    for h in &brief.hotspots {
+        let _ = writeln!(out, "  * inspect first: {h}");
+    }
+    out.push('\n');
+}
+
+fn render_summary(out: &mut String, report: &RunReport, use_color: bool) {
+    let status = match (report.passed, use_color) {
+        (true, true) => "PASS".green().bold().to_string(),
+        (true, false) => "PASS".to_string(),
+        (false, true) => "FAIL".red().bold().to_string(),
+        (false, false) => "FAIL".to_string(),
     };
     let _ = writeln!(
         out,
@@ -125,6 +129,4 @@ pub fn render_human(report: &RunReport, use_color: bool) -> String {
         report.infos,
         report.elapsed_ms
     );
-
-    out
 }

@@ -1,16 +1,20 @@
 //! Blade 11: Manifest/Lockfile dependency bloat & opt-in registry slopsquatting verifier.
 
+mod builtins;
+mod lockfiles;
 pub mod manifests;
 pub mod registry;
+mod scan;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use anyhow::Result;
-use codeknife_core::finding::{Blade, Finding, Severity, Span};
-use codeknife_core::model::{CodeModel, Language};
+use codeknife_core::finding::Finding;
+use codeknife_core::model::CodeModel;
 
-use crate::manifests::{DeclaredDep, collect_manifests};
-use crate::registry::{RegistryEndpoints, RegistryVerdict, check_package_slopsquat};
+use crate::manifests::collect_manifests;
+use crate::registry::RegistryEndpoints;
+use crate::scan::DepsScanner;
 
 #[derive(Debug, Clone, Default)]
 pub struct DepsOptions {
@@ -31,262 +35,7 @@ pub fn analyze(
     opts: &DepsOptions,
 ) -> Result<DepsResult> {
     let inv = collect_manifests(&model.root);
-    let mut findings = Vec::new();
-    let mut notes = Vec::new();
-
-    // Map external imports by (ecosystem_group, normalized_pkg_name) -> Vec<(file, count)>
-    let mut import_files: BTreeMap<(u8, String), BTreeSet<String>> = BTreeMap::new();
-    let mut import_counts: BTreeMap<(u8, String), usize> = BTreeMap::new();
-    let mut first_import_site: BTreeMap<(u8, String), String> = BTreeMap::new();
-
-    for file in &model.files {
-        let group = lang_group(file.language);
-        for raw in &file.external_imports {
-            let pkg = normalize_pkg_name(raw, file.language);
-            if pkg.is_empty() {
-                continue;
-            }
-            let key = (group, pkg);
-            import_files
-                .entry(key.clone())
-                .or_default()
-                .insert(file.path.clone());
-            *import_counts.entry(key.clone()).or_insert(0) += 1;
-            first_import_site
-                .entry(key)
-                .or_insert_with(|| file.path.clone());
-        }
-    }
-
-    let mut declared_keys: HashSet<(u8, String)> = HashSet::new();
-    let mut unique_declared: Vec<&DeclaredDep> = Vec::new();
-
-    for dep in &inv.declared {
-        let key = (
-            lang_group(dep.ecosystem),
-            dep.name.replace('-', "_").to_ascii_lowercase(),
-        );
-        if declared_keys.insert(key.clone()) {
-            unique_declared.push(dep);
-        }
-    }
-
-    // 1. Unused non-dev dependencies + Trivial single-site usage
-    for dep in &unique_declared {
-        if let Some(filter) = changed_files
-            && !filter.contains(&dep.manifest_path)
-        {
-            continue;
-        }
-        let key = (
-            lang_group(dep.ecosystem),
-            dep.name.replace('-', "_").to_ascii_lowercase(),
-        );
-        let used_files = import_files.get(&key).map(|s| s.len()).unwrap_or(0);
-        let used_count = import_counts.get(&key).copied().unwrap_or(0);
-
-        if !dep.is_dev && used_files == 0 && dep.ecosystem != Language::Go {
-            // Note: Rust proc-macro/derive/runtime crates (like serde_derive or tokio) can appear unused in `use`
-            // if only used via attributes; flag cleanly as Info/Warning unless workspace root.
-            findings.push(
-                Finding::new(
-                    "CK_DEP_UNUSED",
-                    Blade::Deps,
-                    Severity::Warning,
-                    Span::lines(&dep.manifest_path, dep.line, dep.line).with_symbol(&dep.name),
-                    format!("declared dependency `{}` has no observed imports in source files", dep.name),
-                    "Remove unused dependencies from the manifest to reduce build time and supply-chain surface.",
-                )
-                .with_impact(45.0),
-            );
-        } else if !dep.is_dev
-            && used_files == 1
-            && used_count == 1
-            && matches!(dep.ecosystem, Language::TypeScript | Language::JavaScript)
-        {
-            findings.push(
-                Finding::new(
-                    "CK_DEP_TRIVIAL_USE",
-                    Blade::Deps,
-                    Severity::Info,
-                    Span::lines(&dep.manifest_path, dep.line, dep.line).with_symbol(&dep.name),
-                    format!("dependency `{}` is imported at a single call site", dep.name),
-                    "Evaluate inlining a tiny helper rather than carrying a third-party dependency.",
-                )
-                .with_impact(25.0),
-            );
-        }
-    }
-
-    // 2. Phantom imports (imported external package missing from manifests)
-    if !inv.declared.is_empty() {
-        for ((group, pkg), files) in &import_files {
-            if let Some(filter) = changed_files
-                && !files.iter().any(|f| filter.contains(f))
-            {
-                continue;
-            }
-            if !declared_keys.contains(&(*group, pkg.clone())) && !is_builtin_node_pkg(pkg) {
-                if *group == 0
-                    && inv
-                        .declared
-                        .iter()
-                        .any(|d| d.ecosystem == Language::Rust && d.name.replace('-', "_") == *pkg)
-                {
-                    continue;
-                }
-                if let Some(sample) = files.iter().next() {
-                    findings.push(
-                        Finding::new(
-                            "CK_DEP_PHANTOM",
-                            Blade::Deps,
-                            Severity::Warning,
-                            Span::lines(sample, 1, 1).with_symbol(pkg.clone()),
-                            format!("imported external package `{pkg}` is missing from project manifests"),
-                            "Add the dependency to your manifest or verify this isn't an AI-hallucinated import.",
-                        )
-                        .with_impact(70.0),
-                    );
-                }
-            }
-        }
-    }
-
-    // 3. Duplicate major versions in lockfile
-    for dup in &inv.duplicates {
-        if let Some(filter) = changed_files
-            && !filter.contains(&dup.lockfile)
-        {
-            continue;
-        }
-        findings.push(
-            Finding::new(
-                "CK_DEP_DUPLICATE_VERSION",
-                Blade::Deps,
-                Severity::Info,
-                Span::lines(&dup.lockfile, 1, 1).with_symbol(&dup.name),
-                format!(
-                    "package `{}` appears with {} major versions in lockfile ({})",
-                    dup.name,
-                    dup.versions.len(),
-                    dup.versions.join(", ")
-                ),
-                "Deduplicate dependency major versions where feasible to trim binary size and install footprint.",
-            )
-            .with_impact(20.0),
-        );
-    }
-
-    // 4. npm install lifecycle scripts
-    for (pkg, lock) in &inv.npm_lifecycle_scripts {
-        findings.push(
-            Finding::new(
-                "CK_DEP_SLOPSQUAT_RISK",
-                Blade::Deps,
-                Severity::Warning,
-                Span::lines(lock, 1, 1).with_symbol(pkg),
-                format!("npm package `{pkg}` runs an install lifecycle script (`hasInstallScript: true`)"),
-                "Audit install scripts for unexpected network/filesystem access.",
-            )
-            .with_impact(55.0),
-        );
-    }
-
-    // 5. Optional live registry verification (`--verify-registry`)
-    if opts.verify_registry {
-        let mut checked = HashSet::new();
-        for dep in &inv.declared {
-            if let Some(filter) = changed_files
-                && !filter.contains(&dep.manifest_path)
-            {
-                continue;
-            }
-            if !checked.insert((dep.ecosystem, dep.name.clone())) {
-                continue;
-            }
-            match check_package_slopsquat(&dep.name, dep.ecosystem, &opts.endpoints) {
-                RegistryVerdict::Healthy => {}
-                RegistryVerdict::Risk(msg) => {
-                    findings.push(
-                        Finding::new(
-                            "CK_DEP_SLOPSQUAT_RISK",
-                            Blade::Deps,
-                            Severity::Error,
-                            Span::lines(&dep.manifest_path, dep.line, dep.line).with_symbol(&dep.name),
-                            msg,
-                            "Verify package name spelling and provenance before installing or merging.",
-                        )
-                        .with_impact(90.0),
-                    );
-                }
-                RegistryVerdict::Unavailable(why) => {
-                    notes.push(format!("registry check skipped for `{}`: {why}", dep.name));
-                }
-            }
-        }
-    }
-
-    Ok(DepsResult { findings, notes })
-}
-
-fn lang_group(lang: Language) -> u8 {
-    match lang {
-        Language::Rust => 0,
-        Language::TypeScript | Language::JavaScript => 1,
-        Language::Python => 2,
-        Language::Go => 3,
-    }
-}
-
-fn normalize_pkg_name(raw: &str, lang: Language) -> String {
-    match lang {
-        Language::Rust => raw.replace('-', "_").to_ascii_lowercase(),
-        Language::TypeScript | Language::JavaScript => {
-            if raw.starts_with('@') {
-                let mut parts = raw.splitn(3, '/');
-                match (parts.next(), parts.next()) {
-                    (Some(scope), Some(name)) => format!("{scope}/{name}")
-                        .replace('-', "_")
-                        .to_ascii_lowercase(),
-                    _ => raw.replace('-', "_").to_ascii_lowercase(),
-                }
-            } else {
-                raw.split('/')
-                    .next()
-                    .unwrap_or(raw)
-                    .replace('-', "_")
-                    .to_ascii_lowercase()
-            }
-        }
-        Language::Python => raw
-            .split('.')
-            .next()
-            .unwrap_or(raw)
-            .replace('-', "_")
-            .to_ascii_lowercase(),
-        Language::Go => raw.to_ascii_lowercase(),
-    }
-}
-
-fn is_builtin_node_pkg(pkg: &str) -> bool {
-    pkg.starts_with("node:")
-        || matches!(
-            pkg,
-            "fs" | "path"
-                | "os"
-                | "http"
-                | "https"
-                | "crypto"
-                | "url"
-                | "util"
-                | "events"
-                | "stream"
-                | "child_process"
-                | "assert"
-                | "buffer"
-                | "process"
-                | "net"
-        )
+    Ok(DepsScanner::new(model, changed_files, &inv).run(opts))
 }
 
 #[cfg(test)]
@@ -298,8 +47,7 @@ mod tests {
     use std::net::TcpListener;
     use tempfile::TempDir;
 
-    #[test]
-    fn detects_unused_phantom_and_slopsquat_404_against_mock_registry() {
+    fn spawn_mock_registry() -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -317,6 +65,12 @@ mod tests {
                 }
             }
         });
+        addr
+    }
+
+    #[test]
+    fn detects_unused_phantom_and_slopsquat_404_against_mock_registry() {
+        let addr = spawn_mock_registry();
 
         let dir = TempDir::new().unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
@@ -354,6 +108,72 @@ mod tests {
             res.findings
                 .iter()
                 .any(|f| f.rule == "CK_DEP_SLOPSQUAT_RISK")
+        );
+    }
+
+    #[test]
+    fn recognizes_go_subpackages_python_stdlib_aliases_and_rust_workspace_paths() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        std::fs::create_dir_all(root.join("goapp/internal/auth")).unwrap();
+        std::fs::write(
+            root.join("goapp/go.mod"),
+            "module example.com/myservice\ngo 1.22\nrequire golang.org/x/crypto v0.20.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("goapp/internal/auth/hash.go"),
+            "package auth\nimport (\n\t\"crypto/sha256\"\n\t\"golang.org/x/crypto/argon2\"\n)\nfunc Sum() { _ = sha256.New(); _ = argon2.IDKey }\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join("pyapp/src/mytool")).unwrap();
+        std::fs::write(
+            root.join("pyapp/pyproject.toml"),
+            "[project]\nname = \"my-tool\"\ndependencies = [\"pyyaml>=6.0\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("pyapp/src/mytool/main.py"),
+            "import calendar\nimport yaml\nimport my_tool\ndef f(): return calendar.isleap(2024)\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join("rsws/core/src")).unwrap();
+        std::fs::create_dir_all(root.join("rsws/cli/src")).unwrap();
+        std::fs::write(
+            root.join("rsws/Cargo.toml"),
+            "[workspace]\nmembers = [\"core\", \"cli\"]\n[workspace.dependencies]\ntoml = \"0.8\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("rsws/core/Cargo.toml"),
+            "[package]\nname = \"ws-core\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("rsws/core/src/lib.rs"),
+            "pub fn ok() -> bool { true }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("rsws/cli/Cargo.toml"),
+            "[package]\nname = \"ws-cli\"\nversion = \"0.1.0\"\n[dependencies]\nws-core = { path = \"../core\" }\ntoml = { workspace = true }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("rsws/cli/src/main.rs"),
+            "use ws_core::ok;\nfn main() { let _ = toml::Value::Boolean(ok()); }\n",
+        )
+        .unwrap();
+
+        let model = build_code_model(root, &Config::default()).unwrap();
+        let res = analyze(&model, None, &DepsOptions::default()).unwrap();
+        assert!(
+            res.findings.is_empty(),
+            "expected zero false positives across go/python/rust deps, got: {:?}",
+            res.findings
         );
     }
 }

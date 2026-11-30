@@ -2,10 +2,18 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use codeknife_core::config::Config;
+use codeknife_core::config::{Config, Thresholds};
 use codeknife_core::finding::{AsciiPicture, Blade, Finding, Severity, Span};
 use codeknife_core::graph::Graph;
-use codeknife_core::model::{CodeModel, Item, ItemId, ItemKind, Visibility};
+use codeknife_core::model::{CodeModel, Item, ItemId, ItemKind, Language, SourceFile, Visibility};
+
+struct ShapeChecker<'a> {
+    model: &'a CodeModel,
+    graph: &'a Graph,
+    t: &'a Thresholds,
+    changed: Option<&'a BTreeSet<String>>,
+    out: Vec<Finding>,
+}
 
 pub fn check_shape_and_cohesion(
     model: &CodeModel,
@@ -13,310 +21,252 @@ pub fn check_shape_and_cohesion(
     cfg: &Config,
     changed_files: Option<&BTreeSet<String>>,
 ) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    let t = &cfg.thresholds;
-
-    // 1. Long files
-    for file in &model.files {
-        if let Some(filter) = changed_files
-            && !filter.contains(&file.path)
-        {
-            continue;
-        }
-        if file.total_lines > t.max_file_lines {
-            findings.push(
-                Finding::new(
-                    "CK_ARCH_LONG_FILE",
-                    Blade::Arch,
-                    Severity::Error,
-                    Span::lines(&file.path, 1, file.total_lines).with_symbol(&file.path),
-                    format!(
-                        "file `{}` is {} lines (limit {})",
-                        file.path, file.total_lines, t.max_file_lines
-                    ),
-                    "Split this file along domain boundaries into cohesive modules.",
-                )
-                .with_impact(75.0)
-                .with_metric(file.total_lines as f64)
-                .with_picture(AsciiPicture::Bar {
-                    label: file.path.clone(),
-                    length: file.total_lines,
-                    most: t.max_file_lines,
-                }),
-            );
-        } else if file.total_lines > t.warn_file_lines {
-            findings.push(
-                Finding::new(
-                    "CK_ARCH_LONG_FILE",
-                    Blade::Arch,
-                    Severity::Warning,
-                    Span::lines(&file.path, 1, file.total_lines).with_symbol(&file.path),
-                    format!(
-                        "file `{}` is {} lines (recommended <= {})",
-                        file.path, file.total_lines, t.warn_file_lines
-                    ),
-                    "Consider splitting independent responsibilities before this file becomes monolithic.",
-                )
-                .with_impact(45.0)
-                .with_metric(file.total_lines as f64)
-                .with_picture(AsciiPicture::Bar {
-                    label: file.path.clone(),
-                    length: file.total_lines,
-                    most: t.warn_file_lines,
-                }),
-            );
-        }
-    }
-
-    // 2. Function / method size, cognitive complexity, nesting, params, bool traps
-    for item in &model.items {
-        if item.is_test || !matches!(item.kind, ItemKind::Function | ItemKind::Method) {
-            continue;
-        }
-        let file = model.file(item.file);
-        if let Some(filter) = changed_files
-            && !filter.contains(&file.path)
-        {
-            continue;
-        }
-        let span = Span::lines(&file.path, item.start_line, item.end_line)
-            .with_symbol(item.qual_name.clone());
-
-        if item.metrics.lines > t.max_fn_lines {
-            findings.push(
-                Finding::new(
-                    "CK_ARCH_LONG_FN",
-                    Blade::Arch,
-                    Severity::Warning,
-                    span.clone(),
-                    format!(
-                        "`{}` is {} lines (limit {})",
-                        item.name, item.metrics.lines, t.max_fn_lines
-                    ),
-                    "Extract meaningful phase-level abstractions rather than mechanical line cuts.",
-                )
-                .with_impact(60.0)
-                .with_metric(item.metrics.lines as f64),
-            );
-        }
-
-        if item.metrics.cognitive > t.max_cognitive_complexity {
-            findings.push(
-                Finding::new(
-                    "CK_ARCH_COGNITIVE_COMPLEXITY",
-                    Blade::Arch,
-                    Severity::Warning,
-                    span.clone(),
-                    format!(
-                        "`{}` cognitive complexity is {} (limit {})",
-                        item.name, item.metrics.cognitive, t.max_cognitive_complexity
-                    ),
-                    "Flatten nested conditionals using early returns, match tables, or domain helpers.",
-                )
-                .with_impact(70.0)
-                .with_metric(item.metrics.cognitive as f64),
-            );
-        }
-
-        if item.metrics.max_nesting > t.max_nesting {
-            findings.push(
-                Finding::new(
-                    "CK_ARCH_DEEP_NESTING",
-                    Blade::Arch,
-                    Severity::Warning,
-                    span.clone(),
-                    format!(
-                        "`{}` nesting depth is {} (limit {})",
-                        item.name, item.metrics.max_nesting, t.max_nesting
-                    ),
-                    "Use guard clauses / early returns to reduce nesting depth.",
-                )
-                .with_impact(50.0)
-                .with_metric(item.metrics.max_nesting as f64),
-            );
-        }
-
-        if item.metrics.param_count > t.max_params {
-            findings.push(
-                Finding::new(
-                    "CK_ARCH_TOO_MANY_PARAMS",
-                    Blade::Arch,
-                    Severity::Warning,
-                    span.clone(),
-                    format!(
-                        "`{}` takes {} parameters (limit {})",
-                        item.name, item.metrics.param_count, t.max_params
-                    ),
-                    "Group cohesive parameters into an options or domain context struct.",
-                )
-                .with_impact(45.0)
-                .with_metric(item.metrics.param_count as f64),
-            );
-        }
-
-        if item.metrics.bool_param_count >= t.max_bool_params {
-            findings.push(
-                Finding::new(
-                    "CK_ARCH_BOOL_TRAP",
-                    Blade::Arch,
-                    Severity::Warning,
-                    span,
-                    format!(
-                        "`{}` has {} boolean flag parameters",
-                        item.name, item.metrics.bool_param_count
-                    ),
-                    "Replace boolean flags with explicit enum variants or separate named functions.",
-                )
-                .with_impact(40.0)
-                .with_metric(item.metrics.bool_param_count as f64),
-            );
-        }
-    }
-
-    // 3. LCOM4 Low-Cohesion Split Hints on large classes/structs
-    check_lcom4_cohesion(
+    let mut checker = ShapeChecker {
         model,
         graph,
-        t.warn_file_lines,
-        changed_files,
-        &mut findings,
-    );
-
-    // 4. Anti-Gaming: Fake Split detection (chains of >=3 private 1-caller helpers with >=4 params)
-    check_fake_splits(model, graph, changed_files, &mut findings);
-
-    findings
+        t: &cfg.thresholds,
+        changed: changed_files,
+        out: Vec::new(),
+    };
+    checker.check_files();
+    checker.check_functions();
+    checker.check_lcom4_cohesion();
+    checker.check_fake_splits();
+    checker.out
 }
 
-fn check_lcom4_cohesion(
-    model: &CodeModel,
-    graph: &Graph,
-    warn_file_lines: usize,
-    changed_files: Option<&BTreeSet<String>>,
-    out: &mut Vec<Finding>,
-) {
-    let mut methods_by_type: HashMap<ItemId, Vec<&Item>> = HashMap::new();
-    for item in &model.items {
-        if item.kind == ItemKind::Method
-            && !item.trait_impl
-            && !item.is_test
-            && let Some(owner_id) = item.owner_type
-        {
-            methods_by_type.entry(owner_id).or_default().push(item);
+impl ShapeChecker<'_> {
+    fn check_files(&mut self) {
+        for file in &self.model.files {
+            if file.is_test_file || self.changed.is_some_and(|f| !f.contains(&file.path)) {
+                continue;
+            }
+            let prod_lines = production_line_count(file);
+            if prod_lines > self.t.max_file_lines {
+                self.push_file_finding(file, prod_lines, Severity::Error, self.t.max_file_lines);
+            } else if prod_lines > self.t.warn_file_lines {
+                self.push_file_finding(file, prod_lines, Severity::Warning, self.t.warn_file_lines);
+            }
         }
     }
 
-    for (owner_id, methods) in methods_by_type {
-        let owner = model.item(owner_id);
-        let file = model.file(owner.file);
-        if let Some(filter) = changed_files
-            && !filter.contains(&file.path)
-        {
-            continue;
+    fn push_file_finding(
+        &mut self,
+        file: &SourceFile,
+        prod_lines: usize,
+        sev: Severity,
+        limit: usize,
+    ) {
+        let (msg, hint, impact) = if sev == Severity::Error {
+            (
+                format!(
+                    "file `{}` has {prod_lines} production lines (limit {limit})",
+                    file.path
+                ),
+                "Split this file along domain boundaries into cohesive modules.",
+                75.0,
+            )
+        } else {
+            (
+                format!(
+                    "file `{}` has {prod_lines} production lines (recommended <= {limit})",
+                    file.path
+                ),
+                "Consider splitting independent responsibilities before this file becomes monolithic.",
+                45.0,
+            )
+        };
+        let span = Span::lines(&file.path, 1, prod_lines).with_symbol(&file.path);
+        self.out.push(
+            Finding::new("CK_ARCH_LONG_FILE", Blade::Arch, sev, span)
+                .with_advice(msg, hint)
+                .with_impact(impact)
+                .with_metric(prod_lines as f64)
+                .with_picture(AsciiPicture::Bar {
+                    label: file.path.clone(),
+                    length: prod_lines,
+                    most: limit,
+                }),
+        );
+    }
+
+    fn check_functions(&mut self) {
+        for item in &self.model.items {
+            if item.is_test || !matches!(item.kind, ItemKind::Function | ItemKind::Method) {
+                continue;
+            }
+            let file = self.model.file(item.file);
+            if self.changed.is_some_and(|f| !f.contains(&file.path)) {
+                continue;
+            }
+            let span = Span::lines(&file.path, item.start_line, item.end_line)
+                .with_symbol(item.qual_name.clone());
+            self.push_fn_threshold_findings(item, &span);
         }
-        if methods.len() < 4 || (file.total_lines <= warn_file_lines && methods.len() < 6) {
-            continue;
+    }
+
+    fn push_fn_threshold_findings(&mut self, item: &Item, span: &Span) {
+        self.push_fn_size_and_nesting(item, span);
+        self.push_fn_complexity_and_params(item, span);
+    }
+
+    fn push_fn_size_and_nesting(&mut self, item: &Item, span: &Span) {
+        if item.metrics.lines > self.t.max_fn_lines {
+            let msg = format!(
+                "`{}` is {} lines (limit {})",
+                item.name, item.metrics.lines, self.t.max_fn_lines
+            );
+            let hint =
+                "Extract meaningful phase-level abstractions rather than mechanical line cuts.";
+            self.emit_fn_metric(
+                span,
+                ("CK_ARCH_LONG_FN", 60.0, item.metrics.lines),
+                (msg, hint),
+            );
         }
-        let clusters = Graph::lcom4_clusters(&methods, &graph.outbound_calls);
-        if clusters.len() >= 2 {
-            let summary: Vec<String> = clusters
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    format!(
-                        "Cluster {}: methods=[{}] fields=[{}]",
-                        i + 1,
-                        c.methods.join(", "),
-                        c.fields.join(", ")
-                    )
-                })
-                .collect();
-            out.push(
-                Finding::new(
-                    "CK_ARCH_LOW_COHESION",
-                    Blade::Arch,
-                    Severity::Warning,
-                    Span::lines(&file.path, owner.start_line, owner.end_line)
-                        .with_symbol(owner.qual_name.clone()),
-                    format!(
-                        "`{}` has LCOM4 = {} disjoint method/field clusters",
-                        owner.name,
-                        clusters.len()
-                    ),
-                    format!(
-                        "Split along natural cohesion seams: {}",
-                        summary.join(" | ")
-                    ),
-                )
-                .with_impact(65.0)
-                .with_metric(clusters.len() as f64),
+        if item.metrics.max_nesting > self.t.max_nesting {
+            let msg = format!(
+                "`{}` nesting depth is {} (limit {})",
+                item.name, item.metrics.max_nesting, self.t.max_nesting
+            );
+            let hint = "Use guard clauses / early returns to reduce nesting depth.";
+            self.emit_fn_metric(
+                span,
+                ("CK_ARCH_DEEP_NESTING", 50.0, item.metrics.max_nesting),
+                (msg, hint),
             );
         }
     }
-}
 
-fn check_fake_splits(
-    model: &CodeModel,
-    graph: &Graph,
-    changed_files: Option<&BTreeSet<String>>,
-    out: &mut Vec<Finding>,
-) {
-    let is_suspicious_helper = |id: ItemId| -> bool {
-        let item = model.item(id);
-        !item.is_test
-            && item.kind == ItemKind::Function
-            && item.visibility == Visibility::Private
-            && item.metrics.param_count >= 4
-            && graph.inbound_calls.get(&id).map(|v| v.len()).unwrap_or(0) == 1
-    };
-
-    let mut flagged = BTreeSet::new();
-    for item in &model.items {
-        if flagged.contains(&item.id) || !is_suspicious_helper(item.id) {
-            continue;
+    fn push_fn_complexity_and_params(&mut self, item: &Item, span: &Span) {
+        if item.metrics.cognitive > self.t.max_cognitive_complexity {
+            let msg = format!(
+                "`{}` cognitive complexity is {} (limit {})",
+                item.name, item.metrics.cognitive, self.t.max_cognitive_complexity
+            );
+            let hint =
+                "Flatten nested conditionals using early returns, match tables, or domain helpers.";
+            self.emit_fn_metric(
+                span,
+                ("CK_ARCH_COGNITIVE_COMPLEXITY", 70.0, item.metrics.cognitive),
+                (msg, hint),
+            );
         }
-        let file = model.file(item.file);
-        if let Some(filter) = changed_files
-            && !filter.contains(&file.path)
+        if item.metrics.param_count > self.t.max_params {
+            let msg = format!(
+                "`{}` takes {} parameters (limit {})",
+                item.name, item.metrics.param_count, self.t.max_params
+            );
+            let hint = "Group cohesive parameters into an options or domain context struct.";
+            self.emit_fn_metric(
+                span,
+                ("CK_ARCH_TOO_MANY_PARAMS", 45.0, item.metrics.param_count),
+                (msg, hint),
+            );
+        }
+        if item.metrics.bool_param_count >= self.t.max_bool_params {
+            let msg = format!(
+                "`{}` has {} boolean flag parameters",
+                item.name, item.metrics.bool_param_count
+            );
+            let hint =
+                "Replace boolean flags with explicit enum variants or separate named functions.";
+            self.emit_fn_metric(
+                span,
+                ("CK_ARCH_BOOL_TRAP", 40.0, item.metrics.bool_param_count),
+                (msg, hint),
+            );
+        }
+    }
+
+    fn emit_fn_metric(
+        &mut self,
+        span: &Span,
+        (rule, impact, val): (&str, f32, usize),
+        (msg, hint): (String, &str),
+    ) {
+        self.out.push(
+            Finding::new(rule, Blade::Arch, Severity::Warning, span.clone())
+                .with_advice(msg, hint)
+                .with_impact(impact)
+                .with_metric(val as f64),
+        );
+    }
+
+    fn check_lcom4_cohesion(&mut self) {
+        let (methods_by_type, fields_per_type) = group_methods_and_fields(self.model);
+        for (owner_id, methods) in methods_by_type {
+            if fields_per_type.get(&owner_id).copied().unwrap_or(0) < 2 {
+                continue;
+            }
+            self.inspect_owner_cohesion(owner_id, &methods);
+        }
+    }
+
+    fn inspect_owner_cohesion(&mut self, owner_id: ItemId, methods: &[&Item]) {
+        let owner = self.model.item(owner_id);
+        let file = self.model.file(owner.file);
+        if self.changed.is_some_and(|f| !f.contains(&file.path))
+            || methods.len() < 4
+            || (file.total_lines <= self.t.warn_file_lines && methods.len() < 6)
         {
-            continue;
+            return;
         }
-        // Walk forward along single-caller private helper chain in the same module
-        let mut chain = vec![item.id];
-        let mut cur = item.id;
-        while chain.len() < 8 {
-            let Some(callees) = graph.outbound_calls.get(&cur) else {
-                break;
-            };
-            let next = callees.iter().copied().find(|&c| {
-                c != cur
-                    && !chain.contains(&c)
-                    && model.item(c).module == item.module
-                    && is_suspicious_helper(c)
-            });
-            match next {
-                Some(n) => {
-                    chain.push(n);
-                    cur = n;
-                }
-                None => break,
-            }
+        let clusters = Graph::lcom4_clusters(methods, &self.graph.outbound_calls);
+        let multi_method_clusters = clusters.iter().filter(|c| c.methods.len() >= 2).count();
+        if clusters.len() < 4 && multi_method_clusters < 2 {
+            return;
         }
-        if chain.len() >= 3 {
-            for &id in &chain {
-                flagged.insert(id);
+        let summary = format_cohesion_clusters(&clusters);
+        self.out.push(
+            Finding::new(
+                "CK_ARCH_LOW_COHESION",
+                Blade::Arch,
+                Severity::Warning,
+                Span::lines(&file.path, owner.start_line, owner.end_line)
+                    .with_symbol(owner.qual_name.clone()),
+            )
+            .with_advice(
+                format!(
+                    "`{}` has LCOM4 = {} disjoint method/field clusters",
+                    owner.name,
+                    clusters.len()
+                ),
+                format!("Split along natural cohesion seams: {summary}"),
+            )
+            .with_impact(65.0)
+            .with_metric(clusters.len() as f64),
+        );
+    }
+
+    fn check_fake_splits(&mut self) {
+        let mut flagged = BTreeSet::new();
+        for item in &self.model.items {
+            if flagged.contains(&item.id) || !self.is_suspicious_helper(item.id) {
+                continue;
             }
+            let file = self.model.file(item.file);
+            if self.changed.is_some_and(|f| !f.contains(&file.path)) {
+                continue;
+            }
+            let chain = self.trace_fake_chain(item);
+            if chain.len() < 3 {
+                continue;
+            }
+            flagged.extend(chain.iter().copied());
             let names: Vec<String> = chain
                 .iter()
-                .map(|&id| model.item(id).name.clone())
+                .map(|&id| self.model.item(id).name.clone())
                 .collect();
-            out.push(
+            self.out.push(
                 Finding::new(
                     "CK_ARCH_FAKE_SPLIT",
                     Blade::Arch,
                     Severity::Warning,
                     Span::lines(&file.path, item.start_line, item.end_line)
                         .with_symbol(item.qual_name.clone()),
+                )
+                .with_advice(
                     format!(
                         "suspicious sequential private helper chain ({}) each passing >= 4 params",
                         names.join(" -> ")
@@ -327,4 +277,93 @@ fn check_fake_splits(
             );
         }
     }
+
+    fn is_suspicious_helper(&self, id: ItemId) -> bool {
+        let item = self.model.item(id);
+        !item.is_test
+            && item.kind == ItemKind::Function
+            && item.visibility == Visibility::Private
+            && item.metrics.param_count >= 4
+            && self.graph.inbound_calls.get(&id).map_or(0, Vec::len) == 1
+    }
+
+    fn trace_fake_chain(&self, start: &Item) -> Vec<ItemId> {
+        let mut chain = vec![start.id];
+        let mut cur = start.id;
+        while chain.len() < 8 {
+            let Some(callees) = self.graph.outbound_calls.get(&cur) else {
+                break;
+            };
+            let next = callees.iter().copied().find(|&c| {
+                c != cur
+                    && !chain.contains(&c)
+                    && self.model.item(c).module == start.module
+                    && self.is_suspicious_helper(c)
+            });
+            match next {
+                Some(n) => {
+                    chain.push(n);
+                    cur = n;
+                }
+                None => break,
+            }
+        }
+        chain
+    }
+}
+
+fn production_line_count(file: &SourceFile) -> usize {
+    if file.language == Language::Rust {
+        for (idx, line) in file.source.lines().enumerate() {
+            if line.trim() == "#[cfg(test)]" {
+                return idx.max(1);
+            }
+        }
+    }
+    file.total_lines
+}
+
+fn group_methods_and_fields(
+    model: &CodeModel,
+) -> (HashMap<ItemId, Vec<&Item>>, HashMap<ItemId, usize>) {
+    let mut methods: HashMap<ItemId, Vec<&Item>> = HashMap::new();
+    let mut fields: HashMap<ItemId, usize> = HashMap::new();
+    for item in &model.items {
+        if let Some(owner_id) = item.owner_type {
+            if item.kind == ItemKind::Field {
+                *fields.entry(owner_id).or_insert(0) += 1;
+            } else if item.kind == ItemKind::Method
+                && !item.trait_impl
+                && !item.is_test
+                && !is_builder_or_accessor(&item.name)
+            {
+                methods.entry(owner_id).or_default().push(item);
+            }
+        }
+    }
+    (methods, fields)
+}
+
+fn format_cohesion_clusters(clusters: &[codeknife_core::graph::CohesionCluster]) -> String {
+    clusters
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            format!(
+                "Cluster {}: methods=[{}] fields=[{}]",
+                i + 1,
+                c.methods.join(", "),
+                c.fields.join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn is_builder_or_accessor(name: &str) -> bool {
+    matches!(name, "new" | "default" | "from" | "into")
+        || name.starts_with("with_")
+        || name.starts_with("set_")
+        || name.starts_with("get_")
+        || name.starts_with("is_")
 }
